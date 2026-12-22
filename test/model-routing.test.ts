@@ -232,3 +232,23 @@ describe("log retention and cost estimate", () => {
     });
   });
 });
+
+describe("per-key conversation clear", () => {
+  it("clears only the named key's conversation log", async () => {
+    const login = await SELF.fetch("https://example.com/api/admin/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ password: "changed-password-2026" }),
+    });
+    const cookie = login.headers.get("Set-Cookie")?.split(";", 1)[0] ?? "";
+    const res = await SELF.fetch("https://example.com/api/admin/clear-logs", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: cookie },
+      body: JSON.stringify({ scope: "conversations", keyId: "nonexistent-key-id" }),
+    });
+    expect(res.status).toBe(200);
+    await expect(res.json()).resolves.toMatchObject({
+      status: "cleared", scope: "conversations", keyId: "nonexistent-key-id", conversations: 0,
+    });
+  });
+});

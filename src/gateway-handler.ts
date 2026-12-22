@@ -478,8 +478,9 @@ async function adminRoute(request: Request, env: Env, url: URL): Promise<Respons
     if (!["conversations", "diagnostics", "all"].includes(scope)) {
       return error(400, "invalid_log_scope", "scope must be conversations, diagnostics or all");
     }
-    const cleared = await state.clearLogs(scope);
-    return json({ status: "cleared", scope, ...cleared });
+    const keyId = isJSONObject(body) && typeof body.keyId === "string" ? body.keyId : "";
+    const cleared = await state.clearLogs(scope, keyId);
+    return json({ status: "cleared", scope, keyId: keyId || undefined, ...cleared });
   }
   if (url.pathname === "/api/admin/alerts/test" && request.method === "POST") {
     const result = await state.notifyAlert("test", "告警测试", "如果你收到这条消息，说明 M365 Gateway 告警通道已打通。");

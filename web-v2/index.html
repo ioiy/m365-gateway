@@ -1189,7 +1189,7 @@
     <div class="sidebar-footer">
       <div style="display:flex;flex-direction:column;gap:8px;width:100%">
         <div style="display:flex;align-items:center;justify-content:space-between">
-          <span id="topWorkerVersion">v0.3.4 · 2026-12-23</span>
+          <span id="topWorkerVersion">v0.3.5 · 2026-12-23</span>
           <button class="btn btn-glass btn-sm" id="btnSidebarLogout">登出</button>
         </div>
         <div class="theme-toggle-group" id="themeToggleGroup">
@@ -3483,12 +3483,27 @@
                     <div><span id="convSelCount" style="color:var(--text-dim);font-size:12px">已选 0 条</span></div>
                     <div style="display:flex;gap:8px">
                       <button class="btn btn-glass btn-sm" id="btnConvDelete" style="color:var(--accent-rose);display:none">删除选中</button>
+                      <button class="btn btn-danger-glass btn-sm" id="btnConvDeleteAll">全部删除</button>
                       <button class="btn btn-glow-blue btn-sm" id="closeConvModal">关闭</button>
                     </div>
                   </div>
                 </div>`;
                 document.body.appendChild(modal);
                 modal.querySelector("#closeConvModal").addEventListener("click", () => modal.remove());
+                modal.querySelector("#btnConvDeleteAll")?.addEventListener("click", async () => {
+                  if (!confirm(`确认删除 Key「${keyName}」的全部对话记录？此操作不可恢复，用量统计不受影响。`)) return;
+                  try {
+                    const r = await fetch("/api/admin/clear-logs", {
+                      method: "POST",
+                      headers: { "Content-Type": "application/json" },
+                      body: JSON.stringify({ scope: "conversations", keyId }),
+                    });
+                    const d = await r.json().catch(() => null);
+                    if (!r.ok) throw new Error("删除失败");
+                    toast(`已删除该 Key 对话记录 ${d.conversations} 条`, "success");
+                    modal.remove();
+                  } catch (e) { toast(e.message, "error"); }
+                });
                 modal.addEventListener("click", (e) => { if (e.target === modal) modal.remove(); });
                 // Filter event handlers — re-fetch and re-render table body
                 async function applyConvFilters() {
@@ -4144,6 +4159,6 @@
       initialize();
     })();
   </script>
-<div style="position:fixed;bottom:8px;left:8px;z-index:9998;font-size:11px;color:var(--text-dim);opacity:0.5;pointer-events:none;font-family:var(--font-mono,monospace);background:var(--input-bg);padding:2px 8px;border-radius:4px;backdrop-filter:blur(4px)">M365 Gateway v0.3.4 · 2026-12-23</div>
+<div style="position:fixed;bottom:8px;left:8px;z-index:9998;font-size:11px;color:var(--text-dim);opacity:0.5;pointer-events:none;font-family:var(--font-mono,monospace);background:var(--input-bg);padding:2px 8px;border-radius:4px;backdrop-filter:blur(4px)">M365 Gateway v0.3.5 · 2026-12-23</div>
 </body>
 </html>

@@ -672,11 +672,13 @@ export class TenantState extends DurableObject<Env> {
     return { conversations, diagnostics };
   }
 
-  async clearLogs(scope: string): Promise<{ conversations: number; diagnostics: number }> {
+  async clearLogs(scope: string, keyId = ""): Promise<{ conversations: number; diagnostics: number }> {
     let conversations = 0;
     let diagnostics = 0;
     if (scope === "conversations" || scope === "all") {
-      conversations = this.ctx.storage.sql.exec("DELETE FROM conversation_log").rowsWritten;
+      conversations = keyId
+        ? this.ctx.storage.sql.exec("DELETE FROM conversation_log WHERE key_id=?", keyId).rowsWritten
+        : this.ctx.storage.sql.exec("DELETE FROM conversation_log").rowsWritten;
     }
     if (scope === "diagnostics" || scope === "all") {
       diagnostics = this.ctx.storage.sql.exec("DELETE FROM diagnostic_events").rowsWritten;
