@@ -153,6 +153,29 @@ export function modelTone(model: string, effort: unknown = ""): string {
   }
 }
 
+/** Reverse-map a ChatHub tone to the canonical model id (permission records
+ * are keyed by model id, while the exchange loop only carries the tone). */
+export function modelIdFromTone(tone: string): string {
+  switch (tone) {
+    case "Gpt_5_5_Chat":
+    case "Gpt_5_5_Reasoning": return "gpt-5.5";
+    case "Gpt_5_6_Chat":
+    case "Gpt_5_6_Reasoning": return "gpt-5.6-sol";
+    case "Gpt_6_Sol_Reasoning": return "gpt-6-sol";
+    case "Gpt_61_Sol_Reasoning": return "gpt-6.1-sol";
+    case "Gpt_6_Astra": return "gpt-6-astra";
+    case "Claude_Sonnet":
+    case "Claude_Sonnet_Reasoning": return "claude-sonnet";
+    case "Claude_Sonnet_5": return "claude-sonnet-5";
+    case "Claude_Opus": return "claude-opus-5.5";
+    case "Claude_Fable": return "claude-fable-5.1";
+    default: {
+      const spec = MODELS.find((m) => m.tone === tone);
+      return spec?.id ?? "";
+    }
+  }
+}
+
 // ChatHub receives UTF-16 strings, while advertised model limits are tokens.
 // Keep a conservative character ceiling so large client histories cannot make
 // a Worker allocate the entire request several times during prompt assembly.

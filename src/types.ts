@@ -55,6 +55,12 @@ export interface PublicAccount {
   egress: AccountEgress;
   /** True only for the one account allowed to serve new upstream work. */
   active: boolean;
+  /** Operator-chosen preferred main account; routing returns to it after a
+   * failure displacement once it is healthy again. */
+  preferred: boolean;
+  /** Last observed upstream CostQuota remaining allowance, when reported. */
+  quotaRemaining: number | null;
+  quotaUpdatedAt: string | null;
   /** Routing isolation; distinct from health isolation after an auth failure. */
   isolated: boolean;
   status: "online" | "expired" | "cooldown" | "isolated";
@@ -64,7 +70,7 @@ export interface PublicAccount {
   refreshScheduledAt: string | null;
   health: "healthy" | "cooldown" | "isolated";
   cooldownUntil: string | null;
-  failureKind: "" | "rate_limit" | "transient" | "auth" | "permanent";
+  failureKind: "" | "rate_limit" | "transient" | "auth" | "permanent" | "model_permission";
   requestCount: number;
   errorCount: number;
   tokenIn: number;

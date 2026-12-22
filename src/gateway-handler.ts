@@ -54,8 +54,12 @@ function json(value: unknown, status = 200, headers?: HeadersInit): Response {
   return Response.json(value, { status, headers: { "Cache-Control": "no-store", ...headers } });
 }
 
-function error(status: number, code: string, message: string): Response {
-  return json({ error: { type: "cloudflare_native_error", code, message } }, status, { "X-M365-Error-Code": code });
+function error(status: number, code: string, message: string, headers?: HeadersInit): Response {
+  return json(
+    { error: { type: "cloudflare_native_error", code, message } },
+    status,
+    { "X-M365-Error-Code": code, ...Object.fromEntries(new Headers(headers)) },
+  );
 }
 
 function isJSONObject(value: unknown): value is Record<string, unknown> {
@@ -69,6 +73,15 @@ function apiKeyInputError(cause: unknown): Response | null {
   }
   if (code === "INVALID_API_KEY_DAYS") {
     return error(400, "invalid_api_key_days", `API Key validity must be a whole number from 0 to ${MAX_API_KEY_VALIDITY_DAYS} days`);
+  }
+  if (code === "INVALID_API_KEY_PERSONALITY") {
+    return error(400, "invalid_api_key_personality", "bound personality does not exist");
+  }
+  if (code === "INVALID_API_KEY_RATE_LIMIT") {
+    return error(400, "invalid_api_key_rate_limit", "rate limit must be a number");
+  }
+  if (code === "INVALID_API_KEY_STATE") {
+    return error(409, "invalid_api_key_state", "a revoked API key can only be renamed, annotated or deleted");
   }
   return null;
 }
@@ -158,16 +171,39 @@ async function adminRoute(request: Request, env: Env, url: URL): Promise<Respons
   if (url.pathname === "/api/admin/keys") {
     if (request.method === "GET") {
       const keys = await state.listAPIKeys();
+      const now = Date.now();
       return json({ keys: keys.map((key) => ({
         id: key.id,
         name: key.name,
+        note: key.note || "",
         prefix: key.prefix,
         createdAt: new Date(key.created_at).toISOString(),
         lastUsedAt: key.last_used_at ? new Date(key.last_used_at).toISOString() : null,
         expiresAt: key.expires_at ? new Date(key.expires_at).toISOString() : null,
         revoked: Boolean(key.revoked),
+        paused: Boolean(key.paused),
+        pausedAt: key.paused_at ? new Date(key.paused_at).toISOString() : null,
+        pauseReason: key.pause_reason || "",
+        status: key.revoked ? "revoked"
+          : key.expires_at && key.expires_at <= now ? "expired"
+          : key.paused ? "paused" : "active",
         personalitySlug: key.personality_slug || "",
         rateLimitRpm: key.rate_limit_rpm || 0,
+        usageToday: {
+          requests: key.today_requests || 0,
+          tokenIn: key.today_token_in || 0,
+          tokenOut: key.today_token_out || 0,
+          errors: key.today_errors || 0,
+        },
+        usageWeek: {
+          requests: key.week_requests || 0,
+          tokenIn: key.week_token_in || 0,
+          tokenOut: key.week_token_out || 0,
+          errors: key.week_errors || 0,
+        },
+        lastErrorAt: key.last_error_at ? new Date(key.last_error_at).toISOString() : null,
+        lastErrorCode: key.last_error_code || "",
+        anomaly: key.anomaly || "",
       })) });
     }
     if (request.method === "POST") {
@@ -206,25 +242,51 @@ async function adminRoute(request: Request, env: Env, url: URL): Promise<Respons
     if (request.method === "PATCH") {
       const body = await jsonBody<unknown>(request);
       if (!isJSONObject(body)) return error(400, "invalid_api_key_request", "API Key request body must be a JSON object");
-      if (body.id !== undefined && typeof body.id !== "string") {
-        return error(400, "invalid_api_key_id", "API Key id must be a string");
+      if (typeof body.id !== "string" || !body.id) {
+        return error(400, "invalid_api_key_id", "API Key id must be a non-empty string");
       }
-      if (body.days !== undefined && typeof body.days !== "number") {
-        return error(400, "invalid_api_key_days", `API Key validity must be a whole number from 0 to ${MAX_API_KEY_VALIDITY_DAYS} days`);
+      // Partial update: only fields actually present are changed, so editing
+      // the personality or rate limit no longer resets the expiry.
+      const patch: {
+        name?: string; note?: string; days?: number;
+        personalitySlug?: string; rateLimitRpm?: number;
+        paused?: boolean; pauseReason?: string;
+      } = {};
+      if (body.name !== undefined) {
+        if (typeof body.name !== "string") return error(400, "invalid_api_key_name", "API Key name must be a string");
+        patch.name = body.name;
       }
-      const days = body.days ?? 0;
-      if (!Number.isInteger(days) || days < 0 || days > MAX_API_KEY_VALIDITY_DAYS) {
-        return error(400, "invalid_api_key_days", `API Key validity must be a whole number from 0 to ${MAX_API_KEY_VALIDITY_DAYS} days`);
+      if (body.note !== undefined) {
+        if (typeof body.note !== "string") return error(400, "invalid_api_key_note", "API Key note must be a string");
+        patch.note = body.note;
+      }
+      if (body.days !== undefined) {
+        if (typeof body.days !== "number" || !Number.isInteger(body.days) || body.days < 0 || body.days > MAX_API_KEY_VALIDITY_DAYS) {
+          return error(400, "invalid_api_key_days", `API Key validity must be a whole number from 0 to ${MAX_API_KEY_VALIDITY_DAYS} days`);
+        }
+        patch.days = body.days;
+      }
+      if (body.personalitySlug !== undefined) {
+        if (typeof body.personalitySlug !== "string") return error(400, "invalid_api_key_personality", "personalitySlug must be a string");
+        patch.personalitySlug = body.personalitySlug;
+      }
+      if (body.rateLimitRpm !== undefined) {
+        if (typeof body.rateLimitRpm !== "number" || !Number.isFinite(body.rateLimitRpm)) {
+          return error(400, "invalid_api_key_rate_limit", "rateLimitRpm must be a number");
+        }
+        patch.rateLimitRpm = body.rateLimitRpm;
+      }
+      if (body.paused !== undefined) {
+        if (typeof body.paused !== "boolean") return error(400, "invalid_api_key_paused", "paused must be a boolean");
+        patch.paused = body.paused;
+      }
+      if (body.pauseReason !== undefined) {
+        if (typeof body.pauseReason !== "string") return error(400, "invalid_api_key_pause_reason", "pauseReason must be a string");
+        patch.pauseReason = body.pauseReason;
       }
       try {
-        let updated = await state.updateAPIKeyExpiry(body.id ?? "", days);
-        if (typeof body.personalitySlug === "string") {
-          updated = await state.updateAPIKeyPersonality(body.id ?? "", body.personalitySlug) || updated;
-        }
-        if (typeof body.rateLimitRpm === "number") {
-          updated = await state.updateAPIKeyRateLimit(body.id ?? "", body.rateLimitRpm) || updated;
-        }
-        return json({ status: updated ? "updated" : "not_found" });
+        const updated = await state.updateAPIKey(body.id, patch);
+        return json({ status: updated ? "updated" : "not_found" }, updated ? 200 : 404);
       } catch (cause) {
         const validation = apiKeyInputError(cause);
         if (validation) return validation;
@@ -245,6 +307,28 @@ async function adminRoute(request: Request, env: Env, url: URL): Promise<Respons
       return json({ usage, days });
     }
   }
+  if (url.pathname === "/api/admin/keys/bulk" && request.method === "POST") {
+    const body = await jsonBody<unknown>(request);
+    if (!isJSONObject(body) || !Array.isArray(body.ids) || body.ids.some((id) => typeof id !== "string")) {
+      return error(400, "invalid_api_key_bulk", "ids must be an array of API Key id strings");
+    }
+    if (body.action !== "pause" && body.action !== "resume" && body.action !== "revoke") {
+      return error(400, "invalid_api_key_bulk", "action must be pause, resume or revoke");
+    }
+    const reason = typeof body.reason === "string" ? body.reason : "";
+    const result = await state.bulkAPIKeys(body.ids as string[], body.action, reason);
+    return json({ status: "done", ...result });
+  }
+  if (url.pathname === "/api/admin/keys/audit" && request.method === "GET") {
+    const limit = Math.max(1, Math.min(500, Number(url.searchParams.get("limit") ?? "100") || 100));
+    const audit = await state.listAPIKeyAudit(limit);
+    return json({
+      audit: audit.map((entry) => ({
+        ...entry,
+        createdAt: new Date(entry.createdAt).toISOString(),
+      })),
+    });
+  }
   if (url.pathname === "/api/admin/personalities") {
     if (request.method === "GET") {
       const list = await state.listPersonalities();
@@ -253,6 +337,7 @@ async function adminRoute(request: Request, env: Env, url: URL): Promise<Respons
         name: p.name,
         slug: p.slug,
         systemPrompt: p.systemPrompt,
+        mode: p.mode,
         isActive: p.isActive,
         createdAt: new Date(p.createdAt).toISOString(),
         updatedAt: new Date(p.updatedAt).toISOString(),
@@ -281,6 +366,13 @@ async function adminRoute(request: Request, env: Env, url: URL): Promise<Respons
       const body = await jsonBody<unknown>(request);
       if (!isJSONObject(body)) return error(400, "invalid_request", "Body must be a JSON object");
       const id = typeof body.id === "string" ? body.id : "";
+      if (body.mode !== undefined) {
+        if (body.mode !== "append" && body.mode !== "replace") {
+          return error(400, "invalid_personality_mode", "mode must be append or replace");
+        }
+        const ok = await state.setPersonalityMode(id, body.mode);
+        return json({ status: ok ? "ok" : "not_found", mode: body.mode });
+      }
       const ok = await state.setActivePersonality(id);
       return json({ status: ok ? "ok" : "not_found" });
     }
@@ -335,17 +427,63 @@ async function adminRoute(request: Request, env: Env, url: URL): Promise<Respons
     }
   }
   if (url.pathname === "/api/admin/settings") {
-    if (request.method === "GET") return json({ settings: {
-      platform: "cloudflare-native",
-      maxAccounts: Number(env.MAX_ACCOUNTS),
-      environment: env.ENVIRONMENT,
-      credentialStorage: CREDENTIAL_STORAGE_DESCRIPTION,
-      sessionTTL: "24 hours",
-      adminSessionTTL: "24 hours",
-      chatSessionTTL: "30 days",
-      capabilities: CAPABILITY_MATRIX,
-    } });
-    return error(501, "not_implemented", "runtime settings editing is not available in the preview build");
+    if (request.method === "GET") {
+      const gateway = await state.gatewaySettings();
+      return json({ settings: {
+        platform: "cloudflare-native",
+        maxAccounts: Number(env.MAX_ACCOUNTS),
+        environment: env.ENVIRONMENT,
+        credentialStorage: CREDENTIAL_STORAGE_DESCRIPTION,
+        sessionTTL: "24 hours",
+        adminSessionTTL: "24 hours",
+        chatSessionTTL: "30 days",
+        licenseType: gateway.licenseType,
+        quotaRotateThreshold: gateway.quotaRotateThreshold,
+        alertWebhookUrl: gateway.alertWebhookUrl,
+        alertTelegramConfigured: gateway.alertTelegramConfigured,
+        alertTelegramChatId: gateway.alertTelegramChatId,
+        logRetentionDays: gateway.logRetentionDays,
+        capabilities: CAPABILITY_MATRIX,
+      } });
+    }
+    if (request.method === "POST") {
+      const body = await jsonBody<unknown>(request);
+      if (!isJSONObject(body)) return error(400, "invalid_settings", "settings body must be a JSON object");
+      try {
+        const updated = await state.updateGatewaySettings({
+          licenseType: typeof body.licenseType === "string" ? body.licenseType : undefined,
+          quotaRotateThreshold: typeof body.quotaRotateThreshold === "number" ? body.quotaRotateThreshold : undefined,
+          alertWebhookUrl: typeof body.alertWebhookUrl === "string" ? body.alertWebhookUrl : undefined,
+          alertTelegramBotToken: typeof body.alertTelegramBotToken === "string" ? body.alertTelegramBotToken : undefined,
+          alertTelegramChatId: typeof body.alertTelegramChatId === "string" ? body.alertTelegramChatId : undefined,
+          logRetentionDays: typeof body.logRetentionDays === "number" ? body.logRetentionDays : undefined,
+        });
+        return json({ status: "updated", settings: updated });
+      } catch (cause) {
+        const code = cause instanceof Error ? cause.message : "";
+        if (code === "INVALID_LICENSE_TYPE") return error(400, "invalid_license_type", "licenseType must be Starter or Premium");
+        if (code === "INVALID_QUOTA_THRESHOLD") return error(400, "invalid_quota_threshold", "quotaRotateThreshold must be a non-negative number");
+        if (code === "INVALID_ALERT_WEBHOOK_URL") return error(400, "invalid_alert_webhook_url", "alertWebhookUrl must be an https URL");
+        if (code === "INVALID_ALERT_TELEGRAM_TOKEN") return error(400, "invalid_alert_telegram_token", "Telegram bot token format is invalid");
+        if (code === "INVALID_ALERT_TELEGRAM_CHAT_ID") return error(400, "invalid_alert_telegram_chat_id", "Telegram chat id must be numeric");
+        if (code === "INVALID_LOG_RETENTION_DAYS") return error(400, "invalid_log_retention_days", "logRetentionDays must be an integer between 0 and 365");
+        throw cause;
+      }
+    }
+    return error(405, "method_not_allowed", "GET or POST is required for /api/admin/settings");
+  }
+  if (url.pathname === "/api/admin/clear-logs" && request.method === "POST") {
+    const body = await jsonBody<unknown>(request);
+    const scope = isJSONObject(body) && typeof body.scope === "string" ? body.scope : "all";
+    if (!["conversations", "diagnostics", "all"].includes(scope)) {
+      return error(400, "invalid_log_scope", "scope must be conversations, diagnostics or all");
+    }
+    const cleared = await state.clearLogs(scope);
+    return json({ status: "cleared", scope, ...cleared });
+  }
+  if (url.pathname === "/api/admin/alerts/test" && request.method === "POST") {
+    const result = await state.notifyAlert("test", "告警测试", "如果你收到这条消息，说明 M365 Gateway 告警通道已打通。");
+    return json({ status: result.sent.length ? "sent" : "not_sent", sent: result.sent, skipped: result.skipped });
   }
   if (url.pathname === "/api/admin/debug/logs" && request.method === "GET") {
     const limit = Number.parseInt(url.searchParams.get("limit") ?? "100", 10);
@@ -571,10 +709,27 @@ async function openAI(
     if (url.pathname === "/v1/messages") return anthropicErrorResponse(401, "authentication_error", "valid API key required");
     return error(401, "auth_error", "valid API key required");
   }
-  // Per-key rate limiting
-  if (keyInfo.rateLimitRpm > 0 && !(await tenant(env).checkRateLimit(keyInfo.id, keyInfo.rateLimitRpm))) {
-    if (url.pathname === "/v1/messages") return anthropicErrorResponse(429, "rate_limit_error", "per-key rate limit exceeded; retry later", "rate_limit_error");
-    return error(429, "rate_limit_error", "per-key rate limit exceeded; retry later");
+  if (keyInfo.paused) {
+    if (url.pathname === "/v1/messages") {
+      return anthropicErrorResponse(403, "permission_error", "this API key is paused by the administrator", "api_key_paused");
+    }
+    return error(403, "api_key_paused", "this API key is paused by the administrator");
+  }
+  // Per-key rate limiting. Model discovery is a read-only probe and does not
+  // consume the inference rate budget.
+  const catalogRead = url.pathname === "/v1/models" && request.method === "GET";
+  if (!catalogRead && keyInfo.rateLimitRpm > 0) {
+    const limit = await tenant(env).checkRateLimitDetailed(keyInfo.id, keyInfo.rateLimitRpm);
+    if (!limit.allowed) {
+      const retryAfter = String(limit.retryAfterSeconds);
+      if (url.pathname === "/v1/messages") {
+        return anthropicErrorResponse(
+          429, "rate_limit_error", "per-key rate limit exceeded; retry later", "rate_limit_error",
+          { "Retry-After": retryAfter },
+        );
+      }
+      return error(429, "rate_limit_error", "per-key rate limit exceeded; retry later", { "Retry-After": retryAfter });
+    }
   }
   // Pass key-bound personality to downstream via request property (lower priority than header)
   if (keyInfo.personalitySlug) {

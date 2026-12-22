@@ -119,6 +119,9 @@ export interface ChatHubRequest {
    * with client tools, or the hidden router's toolChoice="none", infer the
    * compact profile without inspecting prompt text. */
   messageProfile?: "answer" | "caller_tool" | "router";
+  /** Experimental: value sent as the ChatHub licenseType query parameter.
+   * Only "Starter" (default) and "Premium" are honoured. */
+  licenseType?: string;
   signal?: AbortSignal;
   deadlineAt?: number;
 }
@@ -215,7 +218,11 @@ function relayOrigin(value: string): string {
   return url.origin;
 }
 
-function relayTargetQuery(sessionId: string, conversationId: string, requestId: string, _imageFiles = false): string {
+function safeLicenseType(value: string | undefined): string {
+  return value === "Premium" ? "Premium" : "Starter";
+}
+
+function relayTargetQuery(sessionId: string, conversationId: string, requestId: string, _imageFiles = false, licenseType?: string): string {
   const query = new URLSearchParams();
   query.set("chatsessionid", requestId);
   query.set("clientrequestid", requestId);
@@ -225,7 +232,7 @@ function relayTargetQuery(sessionId: string, conversationId: string, requestId: 
   query.set("source", '"officeweb"');
   query.set("product", "Office");
   query.set("agentHost", "Bizchat.FullScreen");
-  query.set("licenseType", "Starter");
+  query.set("licenseType", safeLicenseType(licenseType));
   query.set("agent", "web");
   query.set("scenario", "OfficeWebIncludedCopilot");
   return query.toString();
@@ -238,6 +245,7 @@ async function relayWebSocketRequest(
   requestId: string,
   relay: ChatHubRelay,
   imageFiles = false,
+  licenseType?: string,
 ): Promise<{ url: string; headers: Headers }> {
   const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
   if (!uuid.test(account.oid) || !uuid.test(account.tid)
@@ -249,7 +257,7 @@ async function relayWebSocketRequest(
   const identity = `${account.oid.toLowerCase()}@${account.tid.toLowerCase()}`;
   const path = `/v1/chathub/${identity}`;
   const url = new URL(path, base);
-  const targetQuery = relayTargetQuery(sessionId, conversationId, requestId, imageFiles);
+  const targetQuery = relayTargetQuery(sessionId, conversationId, requestId, imageFiles, licenseType);
   const tokenBytes = textEncoder.encode(account.accessToken).byteLength;
   const queryBytes = textEncoder.encode(targetQuery).byteLength;
   if (tokenBytes === 0 || tokenBytes > 32 * 1024 || queryBytes > 16 * 1024) {
@@ -284,6 +292,24 @@ async function relayWebSocketRequest(
 }
 
 /** Microsoft attaches throttling metadata to successful and failed frames. */
+/** Remaining CostQuota allowance from throttling metadata, when present. */
+export function quotaRemaining(value: unknown): number | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const throttling = value as Record<string, unknown>;
+  const direct = throttling.CostQuota;
+  if (typeof direct === "number") return direct;
+  if (direct && typeof direct === "object" && !Array.isArray(direct)) {
+    const remaining = (direct as Record<string, unknown>).remainingAllowance;
+    if (typeof remaining === "number") return remaining;
+  }
+  const metering = throttling.metering;
+  if (!metering || typeof metering !== "object" || Array.isArray(metering)) return null;
+  const meteredQuota = (metering as Record<string, unknown>).CostQuota;
+  if (!meteredQuota || typeof meteredQuota !== "object" || Array.isArray(meteredQuota)) return null;
+  const remaining = (meteredQuota as Record<string, unknown>).remainingAllowance;
+  return typeof remaining === "number" ? remaining : null;
+}
+
 export function quotaExhausted(value: unknown): boolean {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const throttling = value as Record<string, unknown>;
@@ -1171,7 +1197,7 @@ export function hasNativeFunctionCallEnvelope(value: unknown): boolean {
   return walk(value, 0);
 }
 
-function webSocketURL(account: OAuthTokenSet, sessionId: string, conversationId: string, requestId: string, _imageFiles = false): string {
+function webSocketURL(account: OAuthTokenSet, sessionId: string, conversationId: string, requestId: string, _imageFiles = false, licenseType?: string): string {
   const url = new URL(`${CHAT_HUB}/${encodeURIComponent(account.oid)}@${encodeURIComponent(account.tid)}`);
   url.searchParams.set("chatsessionid", requestId);
   url.searchParams.set("XRoutingParameterSessionKey", requestId);
@@ -1183,7 +1209,7 @@ function webSocketURL(account: OAuthTokenSet, sessionId: string, conversationId:
   url.searchParams.set("source", '"officeweb"');
   url.searchParams.set("product", "Office");
   url.searchParams.set("agentHost", "Bizchat.FullScreen");
-  url.searchParams.set("licenseType", "Starter");
+  url.searchParams.set("licenseType", safeLicenseType(licenseType));
   url.searchParams.set("agent", "web");
   url.searchParams.set("scenario", "OfficeWebIncludedCopilot");
   return url.toString();
@@ -1913,9 +1939,9 @@ async function runChatHub(
   const unknownTargets = new Set<string>();
   let response: Response;
   const connection = relay
-    ? await relayWebSocketRequest(account, request.sessionId, request.conversationId, requestId, relay, uploadedImages.length > 0)
+    ? await relayWebSocketRequest(account, request.sessionId, request.conversationId, requestId, relay, uploadedImages.length > 0, request.licenseType)
     : {
-        url: webSocketURL(account, request.sessionId, request.conversationId, requestId, uploadedImages.length > 0),
+        url: webSocketURL(account, request.sessionId, request.conversationId, requestId, uploadedImages.length > 0, request.licenseType),
         headers: new Headers({
           Upgrade: "websocket",
           Origin: "https://m365.cloud.microsoft",

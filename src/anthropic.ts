@@ -83,6 +83,7 @@ class AnthropicRequestError extends Error {
 
 type AnthropicErrorType =
   | "authentication_error"
+  | "permission_error"
   | "invalid_request_error"
   | "rate_limit_error"
   | "overloaded_error"
@@ -454,9 +455,11 @@ const stableErrorMessages: Record<string, string> = {
   upstream_timeout: "Microsoft ChatHub timed out before completion",
   upstream_response_error: "Microsoft ChatHub returned an incomplete or failed response",
   upstream_error: "Microsoft ChatHub request failed",
+  model_license_required: "No available Microsoft 365 account has a license for this model",
 };
 
 function errorType(status: number, code: string): AnthropicErrorType {
+  if (code === "model_license_required" || code === "api_key_paused") return "permission_error";
   if (status === 401 || status === 403 || code === "auth_error") return "authentication_error";
   if (status === 429 || ["account_cooldown", "account_busy", "upstream_throttled", "upstream_rate_limit"].includes(code)) return "rate_limit_error";
   if (status === 529) return "overloaded_error";

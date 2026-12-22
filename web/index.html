@@ -1165,7 +1165,7 @@
     <div class="sidebar-footer">
       <div style="display:flex;flex-direction:column;gap:8px;width:100%">
         <div style="display:flex;align-items:center;justify-content:space-between">
-          <span id="topWorkerVersion">v0.1.7 · 2026-10-26</span>
+          <span id="topWorkerVersion">v0.3.4 · 2026-12-23</span>
           <button class="btn btn-glass btn-sm" id="btnSidebarLogout">登出</button>
         </div>
         <div class="theme-toggle-group" id="themeToggleGroup">
@@ -1477,6 +1477,40 @@
               <button class="btn btn-glow-blue btn-sm" id="btnAddAccountFromPoolView">添加微软账号 (OAuth)</button>
             </div>
           </div>
+          <div style="display:flex;gap:14px;flex-wrap:wrap;align-items:center;margin-bottom:12px;font-size:12px;color:var(--text-dim)">
+            <label style="display:flex;gap:6px;align-items:center">上游 licenseType（实验）
+              <select id="selLicenseType" class="form-input btn-sm" style="padding:2px 6px;font-size:11px;background:var(--input-bg)">
+                <option value="Starter">Starter（默认）</option>
+                <option value="Premium">Premium（试 Premium 模型）</option>
+              </select>
+            </label>
+            <label style="display:flex;gap:6px;align-items:center">额度剩余 ≤
+              <input type="number" id="iptQuotaThreshold" class="form-input btn-sm" min="0" step="any" value="0" style="width:70px;padding:2px 6px;font-size:11px;background:var(--input-bg)">
+              时提前轮换
+            </label>
+            <button class="btn btn-glass btn-sm" id="btnSaveGatewaySettings">保存路由设置</button>
+          </div>
+          <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:12px;font-size:12px;color:var(--text-dim)">
+            <span style="font-weight:600;color:var(--text-main)">告警推送</span>
+            <input type="url" id="iptAlertWebhook" class="form-input btn-sm" placeholder="Webhook URL（https，可空）" style="width:240px;padding:2px 6px;font-size:11px;background:var(--input-bg)">
+            <input type="password" id="iptAlertTgToken" class="form-input btn-sm" placeholder="Telegram Bot Token（可空）" style="width:200px;padding:2px 6px;font-size:11px;background:var(--input-bg)">
+            <input type="text" id="iptAlertTgChat" class="form-input btn-sm" placeholder="Telegram Chat ID" style="width:140px;padding:2px 6px;font-size:11px;background:var(--input-bg)">
+            <button class="btn btn-glass btn-sm" id="btnSaveAlertSettings">保存告警</button>
+            <button class="btn btn-glass btn-sm" id="btnTestAlert">发送测试</button>
+            <span>额度见底、账号授权失效、全池不可用、Key 用量异常时推送，同类告警每小时最多一次。</span>
+          </div>
+          <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:12px;font-size:12px;color:var(--text-dim)">
+            <span style="font-weight:600;color:var(--text-main)">记录保留</span>
+            <label style="display:flex;gap:6px;align-items:center">对话/诊断记录保留
+              <input type="number" id="iptLogRetentionDays" class="form-input btn-sm" min="0" max="365" step="1" value="7" style="width:64px;padding:2px 6px;font-size:11px;background:var(--input-bg)">
+              天（0 = 不自动清理）
+            </label>
+            <button class="btn btn-glass btn-sm" id="btnSaveRetention">保存保留期</button>
+            <button class="btn btn-danger-glass btn-sm" id="btnClearConversations">清空对话记录</button>
+            <button class="btn btn-danger-glass btn-sm" id="btnClearDiagnostics">清空诊断记录</button>
+            <span>保存后立即按新保留期清理一次；清空不可恢复，不影响用量统计。</span>
+            <span>首选主力被切走后，恢复健康会自动切回；模型无权限时自动改用有权限的账号。</span>
+          </div>
 
           <div class="glass-table-wrapper">
             <table>
@@ -1513,10 +1547,20 @@
             <button class="btn btn-glow-blue btn-sm" id="btnCreateKeyModal">创建新 API Key</button>
           </div>
 
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:12px">
+            <button class="btn btn-glass btn-sm" id="btnBulkPauseKey">批量暂停</button>
+            <button class="btn btn-glass btn-sm" id="btnBulkResumeKey">批量恢复</button>
+            <button class="btn btn-danger-glass btn-sm" id="btnBulkRevokeKey">批量撤销</button>
+            <label style="font-size:12px;color:var(--text-dim);display:flex;gap:6px;align-items:center;cursor:pointer">
+              <input type="checkbox" id="chkShowInactiveKeys" style="cursor:pointer;accent-color:var(--accent-blue)"> 显示已撤销/已过期
+            </label>
+            <button class="btn btn-glass btn-sm" id="btnKeyAudit" style="margin-left:auto">操作记录</button>
+          </div>
           <div class="glass-table-wrapper">
             <table>
               <thead>
                 <tr>
+                  <th style="width:28px"><input type="checkbox" id="chkSelectAllKeys" style="cursor:pointer;accent-color:var(--accent-blue)"></th>
                   <th>状态</th>
                   <th>密钥名称</th>
                   <th>脱敏前缀</th>
@@ -1524,11 +1568,13 @@
                   <th>限速/min</th>
                   <th>有效期限</th>
                   <th>最近使用</th>
+                  <th>用量 今日/7天</th>
+                  <th>错误率(7天)</th>
                   <th>管理操作</th>
                 </tr>
               </thead>
               <tbody id="keysListTbody">
-                <tr><td colspan="7" style="text-align:center;color:var(--text-dim)">载入密钥列表中...</td></tr>
+                <tr><td colspan="11" style="text-align:center;color:var(--text-dim)">载入密钥列表中...</td></tr>
               </tbody>
             </table>
           </div>
@@ -2296,7 +2342,8 @@
           const tr = document.createElement("tr");
 
           let statusBadge = '<span class="badge-glass badge-emerald">正常</span>';
-          if (a.active) statusBadge = '<span class="badge-glass badge-blue">主力服务中</span>';
+          if (a.active) statusBadge = '<span class="badge-glass badge-blue">主力服务中</span>' + (a.preferred ? ' <span class="badge-glass badge-emerald">首选</span>' : '');
+          else if (a.preferred) statusBadge = '<span class="badge-glass badge-amber">首选主力·待回切</span>';
           else if (a.health === "cooldown") statusBadge = '<span class="badge-glass badge-amber">429 冷却中</span>';
           else if (a.health === "isolated") statusBadge = '<span class="badge-glass badge-rose">已隔离</span>';
 
@@ -2315,7 +2362,7 @@
             <td><span class="badge-glass badge-blue">${escapeHtml(({ direct: "直连", relay: "中继" })[a.egress] || a.egress || "直连")}</span></td>
             <td>${tokenBadge}</td>
             <td>${numStr(a.requestCount)} / <span style="color:var(--accent-rose)">${numStr(a.errorCount)}</span></td>
-            <td>入: ${tokenStr(a.tokenIn)} &bull; 出: ${tokenStr(a.tokenOut)}</td>
+            <td>入: ${tokenStr(a.tokenIn)} &bull; 出: ${tokenStr(a.tokenOut)}${a.quotaRemaining !== null && a.quotaRemaining !== undefined ? `<div style="font-size:10px;margin-top:2px;color:${a.quotaRemaining <= 0 ? "var(--accent-rose)" : a.quotaRemaining <= 5 ? "#f59e0b" : "var(--text-dim)"}">额度剩余 ${a.quotaRemaining}${a.quotaUpdatedAt ? " · " + relTime(a.quotaUpdatedAt) : ""}</div>` : ""}</td>
             <td>
               <div style="display:flex;gap:6px;align-items:center">
                 ${a.tokenState === "auth_failed"
@@ -2405,6 +2452,63 @@
           `<option value="${escapeHtml(p.slug)}" ${p.slug === selectedSlug ? "selected" : ""}>${escapeHtml(p.name)}</option>`
         ).join("");
       }
+      let _showInactiveKeys = false;
+      function fmtTokenCount(n) {
+        const v = Number(n) || 0;
+        if (v >= 1e6) return (v / 1e6).toFixed(2) + " M";
+        if (v >= 1e3) return (v / 1e3).toFixed(1) + " K";
+        return String(v);
+      }
+      function keyStatusOf(k) {
+        if (k.status) return k.status;
+        if (k.revoked) return "revoked";
+        if (k.expiresAt && new Date(k.expiresAt).getTime() <= Date.now()) return "expired";
+        if (k.paused) return "paused";
+        return "active";
+      }
+      async function bulkKeys(action) {
+        const ids = [...document.querySelectorAll(".key-select:checked")].map((c) => c.value);
+        if (!ids.length) return toast("先勾选要操作的密钥", "error");
+        const label = { pause: "暂停", resume: "恢复", revoke: "撤销" }[action];
+        if (!confirm(`确认批量${label}选中的 ${ids.length} 个密钥？`)) return;
+        let reason = "";
+        if (action === "pause") {
+          reason = prompt("暂停原因（可空）", "");
+          if (reason === null) return;
+        }
+        try {
+          const r = await fetch("/api/admin/keys/bulk", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ ids, action, reason }),
+          });
+          const data = await r.json().catch(() => ({}));
+          if (!r.ok) throw new Error(data?.error?.message || "批量操作失败");
+          toast(`已${label} ${data.updated} 个密钥${data.failed?.length ? `，${data.failed.length} 个失败` : ""}`, "success");
+          loadKeys();
+        } catch (e) { toast(e.message, "error"); }
+      }
+      async function showKeyAudit() {
+        try {
+          const r = await fetch("/api/admin/keys/audit?limit=100");
+          if (!r.ok) throw new Error("获取操作记录失败");
+          const data = await r.json();
+          const rows = data.audit || [];
+          const ACTION_CN = { create: "创建", pause: "暂停", resume: "恢复", revoke: "撤销", delete: "删除", update: "修改" };
+          const modal = document.createElement("div");
+          modal.style.cssText = "position:fixed;inset:0;background:rgba(0,0,0,0.7);z-index:9999;display:flex;align-items:center;justify-content:center;padding:20px";
+          modal.innerHTML = `<div class="glass-panel" style="padding:24px;max-width:640px;width:100%;max-height:80vh;overflow:auto">
+            <h3 class="card-heading" style="margin-bottom:16px">API Key 操作记录</h3>
+            ${rows.length ? `<table style="width:100%;font-size:12px"><thead><tr><th>时间</th><th>密钥</th><th>操作</th><th>详情</th></tr></thead><tbody>
+              ${rows.map((a) => `<tr><td style="white-space:nowrap">${new Date(a.createdAt).toLocaleString()}</td><td>${escapeHtml(a.keyName || a.keyId)}</td><td>${escapeHtml(ACTION_CN[a.action] || a.action)}</td><td style="color:var(--text-dim)">${escapeHtml(a.detail || "")}</td></tr>`).join("")}
+            </tbody></table>` : "<p style='color:var(--text-dim);text-align:center'>暂无记录</p>"}
+            <div style="margin-top:16px;text-align:right"><button class="btn btn-glow-blue btn-sm" id="closeAuditModal">关闭</button></div>
+          </div>`;
+          document.body.appendChild(modal);
+          modal.querySelector("#closeAuditModal").addEventListener("click", () => modal.remove());
+          modal.addEventListener("click", (e) => { if (e.target === modal) modal.remove(); });
+        } catch (e) { toast(e.message, "error"); }
+      }
       async function loadKeys() {
         await refreshPersonalityCache();
         const tbody = document.getElementById("keysListTbody");
@@ -2415,27 +2519,59 @@
           const data = await res.json();
           const list = data.keys || [];
           if (list.length === 0) {
-            tbody.innerHTML = '<tr><td colspan="7" style="text-align:center;color:var(--text-dim)">暂未创建 API 密钥</td></tr>';
+            tbody.innerHTML = '<tr><td colspan="11" style="text-align:center;color:var(--text-dim)">暂未创建 API 密钥</td></tr>';
+            return;
+          }
+          const visible = list.filter((k) => {
+            const st = keyStatusOf(k);
+            return _showInactiveKeys || (st !== "revoked" && st !== "expired");
+          });
+          if (visible.length === 0) {
+            tbody.innerHTML = '<tr><td colspan="11" style="text-align:center;color:var(--text-dim)">暂无生效中的密钥，勾选上方“显示已撤销/已过期”可查看全部</td></tr>';
             return;
           }
           tbody.innerHTML = "";
-          list.forEach((k) => {
+          visible.forEach((k) => {
             const tr = document.createElement("tr");
-            const isRev = Boolean(k.revoked);
-            const statusTag = isRev 
-              ? '<span class="badge-glass badge-rose">已撤销</span>'
-              : '<span class="badge-glass badge-emerald">生效中</span>';
-
+            const st = keyStatusOf(k);
+            const isRev = st === "revoked";
+            const editable = st === "active" || st === "paused";
+            const STATUS_TAG = {
+              active: '<span class="badge-glass badge-emerald">生效中</span>',
+              paused: '<span class="badge-glass badge-amber">已暂停</span>',
+              expired: '<span class="badge-glass" style="color:var(--text-dim)">已过期</span>',
+              revoked: '<span class="badge-glass badge-rose">已撤销</span>',
+            };
+            const anomalyTag = k.anomaly
+              ? ` <span class="badge-glass badge-rose" title="${escapeHtml(k.anomaly)}">⚠ 异常</span>` : "";
+            if (k.anomaly) tr.style.background = "rgba(244,63,94,0.08)";
+            if (st === "paused") tr.style.opacity = "0.75";
+            const today = k.usageToday || { requests: 0, tokenIn: 0, tokenOut: 0, errors: 0 };
+            const week = k.usageWeek || { requests: 0, tokenIn: 0, tokenOut: 0, errors: 0 };
+            const errRate = week.requests ? (week.errors / week.requests * 100).toFixed(1) + "%" : "—";
+            const pauseInfo = st === "paused"
+              ? `<div style="font-size:11px;color:var(--accent-amber,#f59e0b)">暂停于 ${k.pausedAt ? new Date(k.pausedAt).toLocaleString() : ""}${k.pauseReason ? " · " + escapeHtml(k.pauseReason) : ""}</div>` : "";
+            const noteInfo = k.note
+              ? `<div style="font-size:11px;color:var(--text-dim)">${escapeHtml(k.note)}</div>` : "";
+            const lastError = k.lastErrorAt
+              ? `<div style="font-size:11px;color:var(--accent-rose)">${escapeHtml(k.lastErrorCode || "error")} · ${new Date(k.lastErrorAt).toLocaleString()}</div>` : "";
             tr.innerHTML = `
-              <td>${statusTag}</td>
-              <td><strong style="color:var(--text-main)">${escapeHtml(k.name || "无名称")}</strong></td>
+              <td><input type="checkbox" class="key-select" value="${escapeHtml(k.id)}" ${isRev ? "disabled" : ""} style="cursor:pointer;accent-color:var(--accent-blue)"></td>
+              <td>${STATUS_TAG[st] || STATUS_TAG.active}${anomalyTag}</td>
+              <td><strong style="color:var(--text-main)">${escapeHtml(k.name || "无名称")}</strong>${noteInfo}${pauseInfo}</td>
               <td><span class="mono-tag">${escapeHtml(k.prefix)}...</span></td>
-              <td>${!isRev ? `<select class="form-input btn-sm key-personality-select" data-id="${escapeHtml(k.id)}" style="padding:2px 6px;font-size:11px;background:var(--input-bg)"><option value="">不绑定</option>${personalityOptions(k.personalitySlug)}</select>` : escapeHtml(k.personalitySlug || "—")}</td>
-              <td>${!isRev ? `<input type="number" class="form-input btn-sm key-ratelimit-input" data-id="${escapeHtml(k.id)}" value="${k.rateLimitRpm || 0}" min="0" max="10000" style="width:60px;padding:2px 6px;font-size:11px;background:var(--input-bg)" title="0 = 不限速">` : (k.rateLimitRpm || "—")}</td>
+              <td>${editable ? `<select class="form-input btn-sm key-personality-select" data-id="${escapeHtml(k.id)}" style="padding:2px 6px;font-size:11px;background:var(--input-bg)"><option value="">不绑定</option>${personalityOptions(k.personalitySlug)}</select>` : escapeHtml(k.personalitySlug || "—")}</td>
+              <td>${editable ? `<input type="number" class="form-input btn-sm key-ratelimit-input" data-id="${escapeHtml(k.id)}" value="${k.rateLimitRpm || 0}" min="0" max="10000" style="width:60px;padding:2px 6px;font-size:11px;background:var(--input-bg)" title="0 = 不限速">` : (k.rateLimitRpm || "—")}</td>
               <td>${k.expiresAt ? new Date(k.expiresAt).toLocaleDateString() : "永久"}</td>
               <td>${k.lastUsedAt ? new Date(k.lastUsedAt).toLocaleString() : "从未使用"}</td>
-              <td>
-                ${!isRev ? `<button class="btn btn-glow-blue btn-sm btn-usage-key" data-id="${escapeHtml(k.id)}" data-name="${escapeHtml(k.name || "")}">用量</button>` : ""}
+              <td style="font-size:11px;white-space:nowrap">今日 ${today.requests} 次 · 入 ${fmtTokenCount(today.tokenIn)} 出 ${fmtTokenCount(today.tokenOut)}<br><span style="color:var(--text-dim)">7天 ${week.requests} 次 · 入 ${fmtTokenCount(week.tokenIn)} 出 ${fmtTokenCount(week.tokenOut)}</span></td>
+              <td style="font-size:11px;white-space:nowrap"><span style="color:${week.errors ? "var(--accent-rose)" : "var(--text-dim)"}">${errRate}（${week.errors}/${week.requests}）</span>${lastError}</td>
+              <td style="white-space:nowrap">
+                ${editable ? `<button class="btn btn-glow-blue btn-sm btn-usage-key" data-id="${escapeHtml(k.id)}" data-name="${escapeHtml(k.name || "")}">用量</button>` : ""}
+                
+                ${!isRev ? `<button class="btn btn-glass btn-sm btn-edit-key" data-id="${escapeHtml(k.id)}" data-name="${escapeHtml(k.name || "")}" data-note="${escapeHtml(k.note || "")}">编辑</button>` : ""}
+                ${st === "active" ? `<button class="btn btn-glass btn-sm btn-pause-key" data-id="${escapeHtml(k.id)}">暂停</button>` : ""}
+                ${st === "paused" ? `<button class="btn btn-glow-blue btn-sm btn-resume-key" data-id="${escapeHtml(k.id)}">恢复</button>` : ""}
                 ${!isRev ? `<button class="btn btn-danger-glass btn-sm btn-revoke-key" data-id="${escapeHtml(k.id)}">撤销</button>` : `<button class="btn btn-danger-glass btn-sm btn-delete-key" data-id="${escapeHtml(k.id)}">删除</button>`}
               </td>
             `;
@@ -2499,6 +2635,62 @@
                 });
                 if (!r.ok) throw new Error("设置失败");
                 toast(rpm > 0 ? `限速已设为 ${rpm}/min` : "已取消限速", "success");
+              } catch (e) { toast(e.message, "error"); }
+            });
+          });
+          // Pause / resume / edit / select-all
+          const selectAll = document.getElementById("chkSelectAllKeys");
+          if (selectAll) {
+            selectAll.checked = false;
+            selectAll.onchange = () => {
+              tbody.querySelectorAll(".key-select:not(:disabled)").forEach((c) => { c.checked = selectAll.checked; });
+            };
+          }
+          tbody.querySelectorAll(".btn-pause-key").forEach((b) => {
+            b.addEventListener("click", async () => {
+              const reason = prompt("暂停原因（可空）", "");
+              if (reason === null) return;
+              try {
+                const r = await fetch("/api/admin/keys", {
+                  method: "PATCH",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({ id: b.getAttribute("data-id"), paused: true, pauseReason: reason }),
+                });
+                if (!r.ok) throw new Error("暂停失败");
+                toast("密钥已暂停，客户端将收到 403 api_key_paused", "success");
+                loadKeys();
+              } catch (e) { toast(e.message, "error"); }
+            });
+          });
+          tbody.querySelectorAll(".btn-resume-key").forEach((b) => {
+            b.addEventListener("click", async () => {
+              try {
+                const r = await fetch("/api/admin/keys", {
+                  method: "PATCH",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({ id: b.getAttribute("data-id"), paused: false }),
+                });
+                if (!r.ok) throw new Error("恢复失败");
+                toast("密钥已恢复使用", "success");
+                loadKeys();
+              } catch (e) { toast(e.message, "error"); }
+            });
+          });
+          tbody.querySelectorAll(".btn-edit-key").forEach((b) => {
+            b.addEventListener("click", async () => {
+              const name = prompt("密钥名称", b.getAttribute("data-name") || "");
+              if (name === null || !name.trim()) return;
+              const note = prompt("备注（可空，比如给谁用的）", b.getAttribute("data-note") || "");
+              if (note === null) return;
+              try {
+                const r = await fetch("/api/admin/keys", {
+                  method: "PATCH",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({ id: b.getAttribute("data-id"), name: name.trim(), note }),
+                });
+                if (!r.ok) throw new Error("保存失败");
+                toast("已保存", "success");
+                loadKeys();
               } catch (e) { toast(e.message, "error"); }
             });
           });
@@ -2571,10 +2763,27 @@
                 ${p.isActive
                   ? '<button class="btn btn-sm btn-deactivate-personality" data-id="' + escapeHtml(p.id) + '" style="background:rgba(255,255,255,0.06);border:1px solid rgba(255,255,255,0.15);color:var(--text-dim)">取消默认</button>'
                   : '<button class="btn btn-glow-blue btn-sm btn-activate-personality" data-id="' + escapeHtml(p.id) + '">设为默认</button>'}
+                <button class="btn btn-sm btn-mode-personality" data-id="${escapeHtml(p.id)}" data-mode="${p.mode === "replace" ? "replace" : "append"}" title="追加：人格叠加在客户端系统提示词之前；强行替换：剥掉客户端系统提示词，只用此人格" style="background:${p.mode === "replace" ? "rgba(244,63,94,0.15)" : "rgba(255,255,255,0.06)"};border:1px solid ${p.mode === "replace" ? "rgba(244,63,94,0.5)" : "rgba(255,255,255,0.15)"};color:${p.mode === "replace" ? "#fb7185" : "var(--text-dim)"}">${p.mode === "replace" ? "强行替换·开" : "强行替换·关"}</button>
                 <button class="btn btn-danger-glass btn-sm btn-delete-personality" data-id="${escapeHtml(p.id)}">删除</button>
               </td>
             </tr>
           `).join("");
+          tbody.querySelectorAll(".btn-mode-personality").forEach((b) => {
+            b.addEventListener("click", async () => {
+              const nextMode = b.getAttribute("data-mode") === "replace" ? "append" : "replace";
+              if (nextMode === "replace" && !confirm("开启强行替换后，客户端自带的系统提示词（如 Kilo 的人设与规矩）将被剥掉，只用此人格。工具定义不受影响。确认开启？")) return;
+              try {
+                const r = await fetch("/api/admin/personalities", {
+                  method: "PATCH",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({ id: b.getAttribute("data-id"), mode: nextMode }),
+                });
+                if (!r.ok) throw new Error("设置失败");
+                toast(nextMode === "replace" ? "已开启强行替换" : "已切回追加模式", "success");
+                loadPersonalities();
+              } catch (e) { toast(e.message, "error"); }
+            });
+          });
           tbody.querySelectorAll(".btn-delete-personality").forEach((b) => {
             b.addEventListener("click", async () => {
               if (!confirm("彻底删除此人格？此操作不可恢复。")) return;
@@ -2785,6 +2994,97 @@
 
       // API Key 创建绑定
       document.getElementById("btnCreateKeyModal")?.addEventListener("click", () => openModal("modalCreateNewKey"));
+      (async () => {
+        try {
+          const r = await fetch("/api/admin/settings");
+          if (!r.ok) return;
+          const settings = (await r.json()).settings || {};
+          const sel = document.getElementById("selLicenseType");
+          const ipt = document.getElementById("iptQuotaThreshold");
+          if (sel && settings.licenseType) sel.value = settings.licenseType;
+          if (ipt && settings.quotaRotateThreshold !== undefined) ipt.value = settings.quotaRotateThreshold;
+          const wh = document.getElementById("iptAlertWebhook");
+          const tgToken = document.getElementById("iptAlertTgToken");
+          const tgChat = document.getElementById("iptAlertTgChat");
+          if (wh) wh.value = settings.alertWebhookUrl || "";
+          if (tgToken && settings.alertTelegramConfigured) tgToken.value = "********";
+          if (tgChat) tgChat.value = settings.alertTelegramChatId || "";
+          const ret = document.getElementById("iptLogRetentionDays");
+          if (ret && settings.logRetentionDays !== undefined) ret.value = settings.logRetentionDays;
+        } catch { /* best-effort */ }
+      })();
+      document.getElementById("btnSaveRetention")?.addEventListener("click", async () => {
+        try {
+          const days = parseInt(document.getElementById("iptLogRetentionDays")?.value || "7", 10);
+          const r = await fetch("/api/admin/settings", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ logRetentionDays: days }),
+          });
+          if (!r.ok) { const d = await r.json().catch(() => null); throw new Error(d?.error?.message || "保存失败"); }
+          toast(days === 0 ? "已设为不自动清理" : `记录保留 ${days} 天，已按新规则清理`, "success");
+        } catch (e) { toast(e.message, "error"); }
+      });
+      for (const [btnId, scope, label] of [["btnClearConversations", "conversations", "对话记录"], ["btnClearDiagnostics", "diagnostics", "诊断记录"]]) {
+        document.getElementById(btnId)?.addEventListener("click", async () => {
+          if (!confirm(`确认清空全部${label}？此操作不可恢复，用量统计不受影响。`)) return;
+          try {
+            const r = await fetch("/api/admin/clear-logs", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ scope }),
+            });
+            const d = await r.json().catch(() => null);
+            if (!r.ok) throw new Error("清空失败");
+            toast(`已清空${label} ${scope === "conversations" ? d.conversations : d.diagnostics} 条`, "success");
+          } catch (e) { toast(e.message, "error"); }
+        });
+      }
+      document.getElementById("btnSaveAlertSettings")?.addEventListener("click", async () => {
+        try {
+          const r = await fetch("/api/admin/settings", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              alertWebhookUrl: document.getElementById("iptAlertWebhook")?.value || "",
+              alertTelegramBotToken: document.getElementById("iptAlertTgToken")?.value || "",
+              alertTelegramChatId: document.getElementById("iptAlertTgChat")?.value || "",
+            }),
+          });
+          if (!r.ok) { const d = await r.json().catch(() => null); throw new Error(d?.error?.message || "保存失败"); }
+          toast("告警设置已保存", "success");
+        } catch (e) { toast(e.message, "error"); }
+      });
+      document.getElementById("btnTestAlert")?.addEventListener("click", async () => {
+        try {
+          const r = await fetch("/api/admin/alerts/test", { method: "POST" });
+          const d = await r.json().catch(() => null);
+          if (d?.sent?.length) toast("测试告警已发送：" + d.sent.join(", "), "success");
+          else toast("未发送：请先保存 Webhook 或 Telegram 配置", "error");
+        } catch (e) { toast(e.message, "error"); }
+      });
+      document.getElementById("btnSaveGatewaySettings")?.addEventListener("click", async () => {
+        try {
+          const r = await fetch("/api/admin/settings", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              licenseType: document.getElementById("selLicenseType")?.value || "Starter",
+              quotaRotateThreshold: parseFloat(document.getElementById("iptQuotaThreshold")?.value || "0") || 0,
+            }),
+          });
+          if (!r.ok) throw new Error("保存失败");
+          toast("路由设置已保存，下一次请求生效", "success");
+        } catch (e) { toast(e.message, "error"); }
+      });
+      document.getElementById("btnBulkPauseKey")?.addEventListener("click", () => bulkKeys("pause"));
+      document.getElementById("btnBulkResumeKey")?.addEventListener("click", () => bulkKeys("resume"));
+      document.getElementById("btnBulkRevokeKey")?.addEventListener("click", () => bulkKeys("revoke"));
+      document.getElementById("btnKeyAudit")?.addEventListener("click", () => showKeyAudit());
+      document.getElementById("chkShowInactiveKeys")?.addEventListener("change", (e) => {
+        _showInactiveKeys = e.target.checked;
+        loadKeys();
+      });
       document.getElementById("btnDoCreateKey")?.addEventListener("click", async () => {
         const submit = document.getElementById("btnDoCreateKey");
         if (submit.disabled) return;
@@ -2995,6 +3295,6 @@
       initialize();
     })();
   </script>
-<div style="position:fixed;bottom:8px;left:8px;z-index:9998;font-size:11px;color:var(--text-dim);opacity:0.5;pointer-events:none;font-family:var(--font-mono,monospace);background:var(--input-bg);padding:2px 8px;border-radius:4px;backdrop-filter:blur(4px)">M365 Gateway v0.1.7 · 2026-10-26</div>
+<div style="position:fixed;bottom:8px;left:8px;z-index:9998;font-size:11px;color:var(--text-dim);opacity:0.5;pointer-events:none;font-family:var(--font-mono,monospace);background:var(--input-bg);padding:2px 8px;border-radius:4px;backdrop-filter:blur(4px)">M365 Gateway v0.3.4 · 2026-12-23</div>
 </body>
 </html>

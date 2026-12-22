@@ -1,6 +1,6 @@
 import { waitUntil } from "cloudflare:workers";
-import { classifyAccountFailure } from "./account-routing";
-import { chatHub, ChatHubAttemptError, chatHubInvocationWasSubmitted, clientToolWireName, decodeAZHEXArguments, mayFailOverChatHubFailure, normalizeClientFunctionCall, parseFunctionCall, type ChatHubRelay, type ChatHubRequest, type ChatHubResult, type FunctionCall } from "./chathub";
+import { classifyAccountFailure, isModelLicenseRefusal } from "./account-routing";
+import { chatHub, ChatHubAttemptError, chatHubInvocationWasSubmitted, clientToolWireName, decodeAZHEXArguments, mayFailOverChatHubFailure, normalizeClientFunctionCall, quotaRemaining, parseFunctionCall, type ChatHubRelay, type ChatHubRequest, type ChatHubResult, type FunctionCall } from "./chathub";
 import {
   boundedPortableProtocolSuffix,
   MAX_CALLER_TOOLS_SNAPSHOT_BYTES,
@@ -16,7 +16,7 @@ import {
 import { evaluateCompletionEvidence } from "./completion-evidence";
 import { decryptJSON, encryptJSON, sha256 } from "./crypto";
 import type { Env } from "./types";
-import { canonicalModel, estimatePromptTokens, modelMaxInputTokens, modelPromptCharacterLimit, modelToolResultLimit, modelTone } from "./models";
+import { canonicalModel, estimatePromptTokens, modelIdFromTone, modelMaxInputTokens, modelPromptCharacterLimit, modelToolResultLimit, modelTone } from "./models";
 import type { AccountSelection } from "./tenant-state";
 import {
   completedEvidenceContext,
@@ -193,6 +193,7 @@ export function adoptAccountSelection(active: AccountSelection, replacement: Acc
   active.accountId = replacement.accountId;
   active.sequence = replacement.sequence;
   active.egress = replacement.egress;
+  active.licenseType = replacement.licenseType;
   active.routeEpoch = replacement.routeEpoch;
   active.token = replacement.token;
 }
@@ -1432,6 +1433,7 @@ export function publicFailure(cause: unknown): { code: string; message: string }
   if (raw === "NO_HEALTHY_ACCOUNT" || raw === "SESSION_ACCOUNT_COOLDOWN") return { code: "account_cooldown", message: "all eligible Microsoft 365 accounts are cooling down; retry later" };
   if (raw === "NO_USABLE_ACCOUNT") return { code: "account_pool_isolated", message: "all Microsoft 365 accounts require administrator attention" };
   if (raw === "CHAT_THROTTLED_QUOTA_EXHAUSTED") return { code: "upstream_throttled", message: "the selected Microsoft 365 account has exhausted its current allowance" };
+  if (raw === "MODEL_LICENSE_REQUIRED") return { code: "model_license_required", message: "no available Microsoft 365 account has a license for this model; choose another model or add a Premium-licensed account" };
   if (raw === "CHAT_UPSTREAM_RATE_LIMITED") return { code: "upstream_rate_limit", message: "Microsoft ChatHub is temporarily rate-limited; retry later" };
   if (raw === "CHAT_DISENGAGED") return { code: "upstream_disengaged", message: "Microsoft ChatHub disengaged from this turn; wait briefly and retry with a smaller or simpler request" };
   if (raw === "SESSION_ACCOUNT_ISOLATED" || raw === "SESSION_ACCOUNT_MISSING") return { code: "session_account_unavailable", message: "the account bound to this conversation is unavailable" };
@@ -2503,8 +2505,14 @@ export async function accountForLease(
   env: Env,
   session: DurableObjectStub<ChatSession>,
   lease: ChatLease,
+  modelId = "",
 ): Promise<{ account: AccountSelection; rebound: boolean }> {
   const state = env.TENANTS.getByName(env.TENANT_NAME || "default");
+  // Model-aware routing for uncommitted leases: if the active account is
+  // known to lack this model, move the route to an account that has it.
+  if (modelId && !lease.accountLocked) {
+    try { await state.ensureModelCapableRoute(modelId); } catch { /* best-effort */ }
+  }
   const selection = await state.selectAccount(lease.accountId);
   if (selection) {
     if (!lease.accountId) Object.assign(lease, await session.bindAccount(lease.leaseId, selection.accountId));
@@ -3050,6 +3058,7 @@ async function exchange(
           sessionId: lease.sessionId,
           started: !lease.started,
           tone,
+          licenseType: account.licenseType,
           attachments,
           tools,
           toolChoice,
@@ -3068,6 +3077,19 @@ async function exchange(
         } catch {
           console.error(JSON.stringify({ event: "upstream_run_cleanup_failed" }));
         }
+      }
+      if (isModelLicenseRefusal(result.text ?? "")) {
+        // License refusals arrive as ordinary assistant text. Record the
+        // permission fact and surface a real failure so failover can move
+        // to an account that can serve this model instead of delivering
+        // the refusal as a successful answer.
+        const refusedModel = modelIdFromTone(tone);
+        if (refusedModel) {
+          try {
+            await state.recordModelPermission(lease.accountId, refusedModel, "denied", "model_license_required");
+          } catch { /* best-effort */ }
+        }
+        throw new Error("MODEL_LICENSE_REQUIRED");
       }
       if (guardedEmit && result.text) {
         const suffix = streamTextSuffix(emittedText, result.text);
@@ -3090,6 +3112,24 @@ async function exchange(
       } catch {
         console.error(JSON.stringify({ event: "account_health_success_update_failed" }));
       }
+      // Quota awareness: record the remaining allowance and, for non-tool
+      // turns on an unlocked conversation, rotate before exhaustion.
+      // Tool turns skip rotation so a multi-step task is not split across
+      // accounts mid-flight.
+      try {
+        const remaining = quotaRemaining(result.throttling);
+        if (remaining !== null) {
+          await state.recordAccountQuota(
+            lease.accountId,
+            remaining,
+            !lease.accountLocked && !(tools && tools.length > 0),
+          );
+        }
+        const servedModel = modelIdFromTone(tone);
+        if (servedModel) {
+          await state.recordModelPermission(lease.accountId, servedModel, "granted", "");
+        }
+      } catch { /* best-effort */ }
       return result;
     } catch (originalCause) {
       let cause = originalCause;
@@ -3115,7 +3155,7 @@ async function exchange(
         portableRecoveryPrompt: accountRouteRecoveryPrompt,
         retryUsed: accountRouteRetryUsed,
         deadlineAt: logicalDeadline,
-      }) && attemptedAccounts.size < 2;
+      }) && attemptedAccounts.size < 8;
       if (retryAccountRoute) {
         accountRouteRetryUsed = true;
         let next: AccountSelection | null;
@@ -3158,6 +3198,7 @@ async function exchange(
         }
       }
       const quotaExhausted = cause instanceof Error && cause.message === "CHAT_THROTTLED_QUOTA_EXHAUSTED";
+      const modelLicenseRequired = cause instanceof Error && cause.message === "MODEL_LICENSE_REQUIRED";
       const mayFailOver = mayFailOverExchange(
         disposition?.mayFailOverBeforeVisibleOutput,
         lease.started,
@@ -3166,13 +3207,11 @@ async function exchange(
         invocationSubmitted || !mayFailOverChatHubFailure(cause),
         logicalDeadline,
         Date.now(),
-        quotaExhausted,
-      // A single logical request may use only the current active account and
-      // its immediate successor. Scanning the whole pool after a run of
-      // transient failures contacts dormant accounts and creates the exact
-      // burst/fingerprint pattern that production account isolation is meant
-      // to prevent.
-      ) && attemptedAccounts.size < 3;
+        quotaExhausted || modelLicenseRequired,
+      // Bounded multi-account failover: walk healthy accounts after
+      // confirmed quota/permission/transient failures, capped so one
+      // request cannot expose the whole pool.
+      ) && attemptedAccounts.size < 8;
       if (mayFailOver) {
         let next: AccountSelection | null;
         try {
@@ -3181,7 +3220,7 @@ async function exchange(
           await session.release(lease.leaseId);
           throw selectionCause;
         }
-        if (next) {
+        if (next && !attemptedAccounts.has(next.accountId)) {
           const replacement = await session.switchUncommittedAccount(lease.leaseId, lease.accountId, next.accountId);
           Object.assign(lease, replacement);
           attemptedAccounts.add(next.accountId);
@@ -3925,6 +3964,7 @@ async function routerExchange(
       ...coordinates,
       started: true,
       tone,
+      licenseType: account.licenseType,
       // Normal repair passes are JSON formatters with schemas embedded in the
       // prompt. A final fallback may instead use the isolated native plugin
       // channel, which avoids depending on exact textual JSON formatting.
@@ -6277,7 +6317,7 @@ function chatStream(
 // Personality system prompts that exceed this character ceiling are truncated
 // to preserve context budget.  The head of a persona file carries the role
 // definition and core instructions; the tail is usually examples/edge cases.
-const MAX_PERSONALITY_PROMPT_CHARS = 8_000;
+const MAX_PERSONALITY_PROMPT_CHARS = 64_000;
 
 function boundedPersonalityPrompt(text: string): string {
   if (text.length <= MAX_PERSONALITY_PROMPT_CHARS) return text;
@@ -6300,7 +6340,16 @@ async function injectPersonality(request: Request, env: Env, messages: Array<Rec
     }
     const personality = await state.getPersonalityBySlug(slug);
     if (!personality) return messages;
-    return [{ role: "system", content: boundedPersonalityPrompt(personality.systemPrompt) }, ...messages];
+    (request as unknown as { __personalityApplied?: { slug: string; mode: string } }).__personalityApplied =
+      { slug, mode: personality.mode };
+    const head = { role: "system", content: boundedPersonalityPrompt(personality.systemPrompt) };
+    if (personality.mode === "replace") {
+      // Force-replace: drop the client's own system/developer persona so
+      // only this personality governs the turn. Tool definitions and user
+      // messages are untouched.
+      return [head, ...messages.filter((m) => m.role !== "system" && m.role !== "developer")];
+    }
+    return [head, ...messages];
   } catch {
     return messages;
   }
@@ -6418,7 +6467,7 @@ async function chatCompletions(request: Request, env: Env, metrics?: RequestMetr
   }
   let account: AccountSelection;
   try {
-    const resolution = await accountForLease(env, session, lease);
+    const resolution = await accountForLease(env, session, lease, model);
     account = resolution.account;
     metrics?.setAccountId(account.accountId);
     if (resolution.rebound || restoreCheckpointHistory || shouldRestorePortableTaskFollowup(lease, currentTurnPrompt)) {
@@ -7630,7 +7679,7 @@ async function responsesCore(
   }
   let account: AccountSelection;
   try {
-    const resolution = await accountForLease(env, session, lease);
+    const resolution = await accountForLease(env, session, lease, model);
     account = resolution.account;
     metrics?.setAccountId(account.accountId);
     // A routing checkpoint deliberately abandons its upstream coordinates but
@@ -7885,9 +7934,13 @@ async function responses(request: Request, env: Env, metrics?: RequestMetricTrac
       if (pSlug) {
         const personality = await state.getPersonalityBySlug(pSlug);
         if (personality) {
+          (request as unknown as { __personalityApplied?: { slug: string; mode: string } }).__personalityApplied =
+            { slug: pSlug, mode: personality.mode };
           const existing = typeof parsed.instructions === "string" ? parsed.instructions : "";
           const boundedPrompt = boundedPersonalityPrompt(personality.systemPrompt);
-          parsed.instructions = existing ? `${boundedPrompt}\n\n${existing}` : boundedPrompt;
+          parsed.instructions = personality.mode === "replace"
+            ? boundedPrompt
+            : existing ? `${boundedPrompt}\n\n${existing}` : boundedPrompt;
         }
       }
     } catch { /* fail open */ }
@@ -8003,7 +8056,13 @@ export async function openAIRequest(
         try {
           const state = env.TENANTS.getByName(env.TENANT_NAME || "default");
           const tokenUsage = metrics?.usage() ?? { input_tokens: 0, output_tokens: 0, total_tokens: 0 };
-          await state.recordAPIKeyUsage(keyId, tokenUsage.input_tokens, tokenUsage.output_tokens, !response.ok);
+          await state.recordAPIKeyUsage(
+            keyId,
+            tokenUsage.input_tokens,
+            tokenUsage.output_tokens,
+            !response.ok,
+            response.headers.get("X-M365-Error-Code") ?? "",
+          );
         } catch { /* best-effort */ }
       }
       // Record conversation log entry (best-effort, async, never blocks response)
@@ -8011,6 +8070,18 @@ export async function openAIRequest(
         try {
           const state = env.TENANTS.getByName(env.TENANT_NAME || "default");
           const endpoint = isChatCompletion ? "chat/completions" : "responses";
+      // The log captures the raw client request; annotate it so the admin
+      // can see which personality actually governed the upstream turn.
+      const applied = (request as unknown as { __personalityApplied?: { slug: string; mode: string } }).__personalityApplied;
+      if (applied && Array.isArray(convRequestMessages)) {
+        const marker = {
+          role: "system",
+          content: applied.mode === "replace"
+            ? `[网关人格 ${applied.slug} 强行替换：客户端系统提示词已剥掉，以下仅为原始请求留档，实际上游只收到此人格]`
+            : `[网关人格 ${applied.slug} 追加模式：人格提示词叠加在以下原始请求之前]`,
+        };
+        convRequestMessages = [marker, ...convRequestMessages];
+      }
           const durationMs = Date.now() - requestStartedAt;
           const errorCode = response.headers.get("X-M365-Error-Code") ?? "";
           const tokenUsage = metrics?.usage() ?? { input_tokens: 0, output_tokens: 0, total_tokens: 0 };
@@ -8155,6 +8226,7 @@ export async function openAIRequest(
     if (code === "CHAT_RUN_ALREADY_ACTIVE") return apiError(409, "conversation_busy", "this conversation already has an active request", { "Retry-After": "1" });
     if (code === "ACCOUNT_QUEUE_TIMEOUT") return apiError(429, "account_busy", "the Microsoft 365 account is busy; retry later", { "Retry-After": "5" });
     if (code === "CHAT_THROTTLED_QUOTA_EXHAUSTED") return apiError(429, "upstream_throttled", "the selected Microsoft 365 account has exhausted its current allowance", { "Retry-After": "60" });
+    if (code === "MODEL_LICENSE_REQUIRED") return apiError(403, "model_license_required", "no available Microsoft 365 account has a license for this model; choose another model or add a Premium-licensed account");
     if (code === "CHAT_UPSTREAM_RATE_LIMITED") return apiError(429, "upstream_rate_limit", "Microsoft ChatHub is temporarily rate-limited; retry later", { "Retry-After": "60" });
     if (code === "UNSUPPORTED_MODEL") return apiError(400, "unsupported_model", "the requested model is not supported by this gateway");
     if (code === "TOOL_DECISION_INVALID") return apiError(502, "tool_decision_invalid", "Microsoft 365 returned a malformed tool decision");

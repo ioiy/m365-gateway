@@ -1,5 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
-import { classifyAccountFailure } from "./account-routing";
+import { classifyAccountFailure, isModelLicenseRefusal } from "./account-routing";
 import { decryptJSON, encryptJSON, passwordRecord, randomToken, sha256, verifyPassword } from "./crypto";
 import { refreshToken } from "./oauth";
 import { chatHub } from "./chathub";
@@ -100,11 +100,53 @@ interface APIKeyRow {
   last_used_at: number;
   expires_at: number;
   revoked: number;
+  paused: number;
+  paused_at: number;
+  pause_reason: string;
+  note: string;
+  last_error_at: number;
+  last_error_code: string;
+}
+
+export interface APIKeyListRow extends APIKeyRow {
+  personality_slug: string;
+  rate_limit_rpm: number;
+  today_requests: number;
+  today_token_in: number;
+  today_token_out: number;
+  today_errors: number;
+  week_requests: number;
+  week_token_in: number;
+  week_token_out: number;
+  week_errors: number;
+  prev_week_requests: number;
+  prev_month_requests: number;
+  anomaly: string;
+}
+
+export interface APIKeyPatch {
+  name?: string;
+  note?: string;
+  days?: number;
+  personalitySlug?: string;
+  rateLimitRpm?: number;
+  paused?: boolean;
+  pauseReason?: string;
 }
 
 export const MAX_API_KEY_NAME_CHARACTERS = 100;
 export const MAX_API_KEY_VALIDITY_DAYS = 3_650;
+export const MAX_API_KEY_NOTE_CHARACTERS = 500;
 const API_KEY_LAST_USED_WRITE_INTERVAL_MS = 60_000;
+// Usage statistics are bucketed by Asia/Shanghai calendar days (UTC+8, no DST)
+// so the admin dashboard matches the operator's local day instead of UTC.
+const SHANGHAI_OFFSET_MS = 8 * 3_600_000;
+export function shanghaiDateStr(timestampMs: number): string {
+  return new Date(timestampMs + SHANGHAI_OFFSET_MS).toISOString().slice(0, 10);
+}
+function shanghaiDayStartMs(timestampMs: number): number {
+  return Date.parse(`${shanghaiDateStr(timestampMs)}T00:00:00.000Z`) - SHANGHAI_OFFSET_MS;
+}
 
 export interface UpstreamLease {
   ok: boolean;
@@ -114,12 +156,15 @@ export interface UpstreamLease {
   code?: "ACCOUNT_NOT_ACTIVE" | "ACCOUNT_MISSING";
 }
 
-export type AccountFailureKind = "rate_limit" | "transient" | "auth" | "permanent";
+export type AccountFailureKind = "rate_limit" | "transient" | "auth" | "permanent" | "model_permission";
+
+export type ModelPermissionState = "granted" | "denied" | "unknown";
 
 export interface AccountSelection {
   accountId: string;
   sequence: number;
   egress: AccountEgress;
+  licenseType: string;
   /** Persisted routing generation. Useful to reject stale failure reports. */
   routeEpoch: number;
   token: OAuthTokenSet;
@@ -312,6 +357,15 @@ export class TenantState extends DurableObject<Env> {
         count INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (key_id, window_start)
       );
+      CREATE TABLE IF NOT EXISTS api_key_audit (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        key_id TEXT NOT NULL,
+        key_name TEXT NOT NULL DEFAULT '',
+        action TEXT NOT NULL,
+        detail TEXT NOT NULL DEFAULT '',
+        created_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS api_key_audit_time ON api_key_audit(created_at DESC);
       CREATE TABLE IF NOT EXISTS request_dedup (
         fingerprint TEXT PRIMARY KEY,
         key_id TEXT NOT NULL,
@@ -331,6 +385,11 @@ export class TenantState extends DurableObject<Env> {
         expires_at INTEGER NOT NULL,
         created_at INTEGER NOT NULL,
         UNIQUE(account_id,waiter_id)
+      );
+      CREATE TABLE IF NOT EXISTS account_quota (
+        account_id TEXT PRIMARY KEY,
+        remaining REAL NOT NULL,
+        updated_at INTEGER NOT NULL
       );
       CREATE TABLE IF NOT EXISTS account_model_permissions (
         account_id TEXT NOT NULL,
@@ -415,7 +474,6 @@ export class TenantState extends DurableObject<Env> {
       );
       CREATE INDEX IF NOT EXISTS conversation_log_key_time ON conversation_log(key_id, created_at DESC);
       CREATE INDEX IF NOT EXISTS conversation_log_created_at ON conversation_log(created_at DESC);
-      CREATE INDEX IF NOT EXISTS conversation_log_account ON conversation_log(account_id);
     `);
     // The prune counters are intentionally kept in memory so terminal writes
     // do not perform an extra metadata write.  Rehydrate their phase once at
@@ -444,11 +502,29 @@ export class TenantState extends DurableObject<Env> {
     if (!apiKeyColumns.has("last_used_at")) this.ctx.storage.sql.exec("ALTER TABLE api_keys ADD COLUMN last_used_at INTEGER NOT NULL DEFAULT 0");
     if (!apiKeyColumns.has("personality_slug")) this.ctx.storage.sql.exec("ALTER TABLE api_keys ADD COLUMN personality_slug TEXT NOT NULL DEFAULT ''");
     if (!apiKeyColumns.has("rate_limit_rpm")) this.ctx.storage.sql.exec("ALTER TABLE api_keys ADD COLUMN rate_limit_rpm INTEGER NOT NULL DEFAULT 0");
+    if (!apiKeyColumns.has("paused")) this.ctx.storage.sql.exec("ALTER TABLE api_keys ADD COLUMN paused INTEGER NOT NULL DEFAULT 0");
+    if (!apiKeyColumns.has("paused_at")) this.ctx.storage.sql.exec("ALTER TABLE api_keys ADD COLUMN paused_at INTEGER NOT NULL DEFAULT 0");
+    if (!apiKeyColumns.has("pause_reason")) this.ctx.storage.sql.exec("ALTER TABLE api_keys ADD COLUMN pause_reason TEXT NOT NULL DEFAULT ''");
+    if (!apiKeyColumns.has("note")) this.ctx.storage.sql.exec("ALTER TABLE api_keys ADD COLUMN note TEXT NOT NULL DEFAULT ''");
+    if (!apiKeyColumns.has("last_error_at")) this.ctx.storage.sql.exec("ALTER TABLE api_keys ADD COLUMN last_error_at INTEGER NOT NULL DEFAULT 0");
+    if (!apiKeyColumns.has("last_error_code")) this.ctx.storage.sql.exec("ALTER TABLE api_keys ADD COLUMN last_error_code TEXT NOT NULL DEFAULT ''");
     // conversation_log migrations
     const convLogColumns = new Set(this.ctx.storage.sql.exec<{ name: string }>("PRAGMA table_info(conversation_log)").toArray().map((column) => column.name));
     if (!convLogColumns.has("request_messages")) this.ctx.storage.sql.exec("ALTER TABLE conversation_log ADD COLUMN request_messages TEXT NOT NULL DEFAULT ''");
     if (!convLogColumns.has("response_messages")) this.ctx.storage.sql.exec("ALTER TABLE conversation_log ADD COLUMN response_messages TEXT NOT NULL DEFAULT ''");
     if (!convLogColumns.has("account_id")) this.ctx.storage.sql.exec("ALTER TABLE conversation_log ADD COLUMN account_id TEXT NOT NULL DEFAULT ''");
+    // Index only after the column migration above: on a fresh database the
+    // CREATE TABLE has no account_id yet, so indexing earlier broke migrate().
+    this.ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS conversation_log_account ON conversation_log(account_id)");
+    const personalityColumns = new Set(this.ctx.storage.sql.exec<{ name: string }>("PRAGMA table_info(personalities)").toArray().map((column) => column.name));
+    if (!personalityColumns.has("mode")) {
+      this.ctx.storage.sql.exec("ALTER TABLE personalities ADD COLUMN mode TEXT NOT NULL DEFAULT 'append'");
+    }
+    const permissionColumns = new Set(this.ctx.storage.sql.exec<{ name: string }>("PRAGMA table_info(account_model_permissions)").toArray().map((column) => column.name));
+    if (!permissionColumns.has("state")) {
+      this.ctx.storage.sql.exec("ALTER TABLE account_model_permissions ADD COLUMN state TEXT NOT NULL DEFAULT ''");
+      this.ctx.storage.sql.exec("UPDATE account_model_permissions SET state=CASE WHEN has_permission=1 THEN 'granted' ELSE 'denied' END WHERE state=''");
+    }
     await this.ensureDeploymentAPIKey();
     let nextSequence = Number.parseInt(this.meta("account_sequence_counter") ?? "0", 10) || 0;
     const maxSequence = this.ctx.storage.sql.exec<{ value: number }>("SELECT COALESCE(MAX(sequence_no),0) AS value FROM accounts").one().value;
@@ -516,6 +592,244 @@ export class TenantState extends DurableObject<Env> {
     );
   }
 
+  gatewaySettings(): {
+    licenseType: string; quotaRotateThreshold: number;
+    alertWebhookUrl: string; alertTelegramConfigured: boolean; alertTelegramChatId: string;
+    logRetentionDays: number;
+  } {
+    const threshold = Number.parseFloat(this.meta("quota_rotate_threshold") ?? "");
+    return {
+      licenseType: this.meta("license_type") === "Premium" ? "Premium" : "Starter",
+      quotaRotateThreshold: Number.isFinite(threshold) ? threshold : 0,
+      alertWebhookUrl: this.meta("alert_webhook_url") ?? "",
+      // The bot token itself is never returned to the admin UI.
+      alertTelegramConfigured: Boolean(this.meta("alert_telegram_bot_token")),
+      alertTelegramChatId: this.meta("alert_telegram_chat_id") ?? "",
+      logRetentionDays: (() => {
+        const days = Number.parseInt(this.meta("log_retention_days") ?? "", 10);
+        return Number.isFinite(days) && days >= 0 ? days : 7;
+      })(),
+    };
+  }
+
+  async updateGatewaySettings(patch: {
+    licenseType?: string; quotaRotateThreshold?: number;
+    alertWebhookUrl?: string; alertTelegramBotToken?: string; alertTelegramChatId?: string;
+    logRetentionDays?: number;
+  }): Promise<ReturnType<TenantState["gatewaySettings"]>> {
+    if (patch.licenseType !== undefined) {
+      if (patch.licenseType !== "Starter" && patch.licenseType !== "Premium") {
+        throw new Error("INVALID_LICENSE_TYPE");
+      }
+      this.setMeta("license_type", patch.licenseType);
+    }
+    if (patch.quotaRotateThreshold !== undefined) {
+      if (!Number.isFinite(patch.quotaRotateThreshold) || patch.quotaRotateThreshold < 0) {
+        throw new Error("INVALID_QUOTA_THRESHOLD");
+      }
+      this.setMeta("quota_rotate_threshold", String(patch.quotaRotateThreshold));
+    }
+    if (patch.alertWebhookUrl !== undefined) {
+      const url = patch.alertWebhookUrl.trim();
+      if (url && !/^https:\/\/[^\s]{4,500}$/u.test(url)) throw new Error("INVALID_ALERT_WEBHOOK_URL");
+      this.setMeta("alert_webhook_url", url);
+    }
+    if (patch.alertTelegramBotToken !== undefined) {
+      const token = patch.alertTelegramBotToken.trim();
+      // Empty string clears; a masked placeholder from the UI keeps the old one.
+      if (token !== "********") {
+        if (token && !/^[0-9]{5,}:[A-Za-z0-9_-]{20,}$/u.test(token)) throw new Error("INVALID_ALERT_TELEGRAM_TOKEN");
+        this.setMeta("alert_telegram_bot_token", token);
+      }
+    }
+    if (patch.alertTelegramChatId !== undefined) {
+      const chatId = patch.alertTelegramChatId.trim();
+      if (chatId && !/^-?[0-9]{3,20}$/u.test(chatId)) throw new Error("INVALID_ALERT_TELEGRAM_CHAT_ID");
+      this.setMeta("alert_telegram_chat_id", chatId);
+    }
+    if (patch.logRetentionDays !== undefined) {
+      if (!Number.isInteger(patch.logRetentionDays) || patch.logRetentionDays < 0 || patch.logRetentionDays > 365) {
+        throw new Error("INVALID_LOG_RETENTION_DAYS");
+      }
+      this.setMeta("log_retention_days", String(patch.logRetentionDays));
+      this.pruneExpiredLogs();
+    }
+    return this.gatewaySettings();
+  }
+
+  /** Delete conversation/diagnostic rows older than the retention setting.
+   * 0 days means keep forever (per-key conversation cap still applies). */
+  pruneExpiredLogs(): { conversations: number; diagnostics: number } {
+    const days = this.gatewaySettings().logRetentionDays;
+    if (days <= 0) return { conversations: 0, diagnostics: 0 };
+    const cutoff = Date.now() - days * 86_400_000;
+    const conversations = this.ctx.storage.sql.exec(
+      "DELETE FROM conversation_log WHERE created_at<?", cutoff,
+    ).rowsWritten;
+    const diagnostics = this.ctx.storage.sql.exec(
+      "DELETE FROM diagnostic_events WHERE at<?", cutoff,
+    ).rowsWritten;
+    return { conversations, diagnostics };
+  }
+
+  async clearLogs(scope: string): Promise<{ conversations: number; diagnostics: number }> {
+    let conversations = 0;
+    let diagnostics = 0;
+    if (scope === "conversations" || scope === "all") {
+      conversations = this.ctx.storage.sql.exec("DELETE FROM conversation_log").rowsWritten;
+    }
+    if (scope === "diagnostics" || scope === "all") {
+      diagnostics = this.ctx.storage.sql.exec("DELETE FROM diagnostic_events").rowsWritten;
+      this.diagnosticWritesSincePrune = 0;
+    }
+    return { conversations, diagnostics };
+  }
+
+  /**
+   * Best-effort operator alert via generic webhook and/or Telegram.
+   * Identical events are de-duplicated for one hour so a flapping account
+   * cannot spam the operator. Never throws into request handling.
+   */
+  async notifyAlert(event: string, title: string, message: string): Promise<{ sent: string[]; skipped: boolean }> {
+    const webhookUrl = this.meta("alert_webhook_url") ?? "";
+    const botToken = this.meta("alert_telegram_bot_token") ?? "";
+    const chatId = this.meta("alert_telegram_chat_id") ?? "";
+    if (!webhookUrl && !(botToken && chatId)) return { sent: [], skipped: true };
+    const dedupKey = `alert_last_${event}`;
+    const last = Number.parseInt(this.meta(dedupKey) ?? "0", 10) || 0;
+    if (event !== "test" && Date.now() - last < 3_600_000) return { sent: [], skipped: true };
+    this.setMeta(dedupKey, String(Date.now()));
+    const sent: string[] = [];
+    const text = `【M365 Gateway】${title}\n${message}`;
+    const attempts: Array<Promise<void>> = [];
+    if (webhookUrl) {
+      attempts.push((async () => {
+        const response = await fetch(webhookUrl, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ event, title, message, text, at: new Date().toISOString() }),
+          signal: AbortSignal.timeout(5_000),
+        });
+        if (response.ok) sent.push("webhook");
+      })());
+    }
+    if (botToken && chatId) {
+      attempts.push((async () => {
+        const response = await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ chat_id: chatId, text }),
+          signal: AbortSignal.timeout(5_000),
+        });
+        if (response.ok) sent.push("telegram");
+      })());
+    }
+    await Promise.allSettled(attempts);
+    return { sent, skipped: false };
+  }
+
+  private accountEmail(accountId: string): string {
+    return this.ctx.storage.sql.exec<{ email: string }>(
+      "SELECT email FROM accounts WHERE id=? LIMIT 1", accountId,
+    ).toArray()[0]?.email ?? accountId.slice(0, 8);
+  }
+
+  private preferredAccountId(): string {
+    return this.meta("preferred_account_id")?.trim() ?? "";
+  }
+
+  modelPermissionState(accountId: string, modelId: string): ModelPermissionState {
+    if (!accountId || !modelId) return "unknown";
+    const row = this.ctx.storage.sql.exec<{ state: string; has_permission: number }>(
+      "SELECT state,has_permission FROM account_model_permissions WHERE account_id=? AND model_id=? LIMIT 1",
+      accountId, modelId,
+    ).toArray()[0];
+    if (!row) return "unknown";
+    if (row.state === "granted" || row.state === "denied" || row.state === "unknown") return row.state;
+    return row.has_permission === 1 ? "granted" : "denied";
+  }
+
+  recordModelPermission(accountId: string, modelId: string, state: ModelPermissionState, errorMessage = ""): void {
+    if (!accountId || !modelId) return;
+    // Avoid a write on every successful request once the fact is known.
+    if (state === "granted" && this.modelPermissionState(accountId, modelId) === "granted") return;
+    this.ctx.storage.sql.exec(
+      `INSERT INTO account_model_permissions(account_id,model_id,has_permission,error_message,checked_at,state)
+       VALUES(?,?,?,?,?,?)
+       ON CONFLICT(account_id,model_id) DO UPDATE SET
+         has_permission=excluded.has_permission,error_message=excluded.error_message,
+         checked_at=excluded.checked_at,state=excluded.state`,
+      accountId, modelId, state === "granted" ? 1 : 0, errorMessage.slice(0, 300), Date.now(), state,
+    );
+  }
+
+  /**
+   * If the active account is known to lack permission for this model, move
+   * the global route to a healthy account that has it (or, failing that, one
+   * whose permission is still unknown and worth trying). This keeps the
+   * single-active routing fences intact while making selection model-aware.
+   */
+  ensureModelCapableRoute(modelId: string): void {
+    if (!modelId || this.meta("auto_route_disabled") === "1") return;
+    const route = this.ensureActiveAccountRoute();
+    if (!route.accountId) return;
+    if (this.modelPermissionState(route.accountId, modelId) !== "denied") return;
+    const candidates = this.orderedAvailableAccounts().filter((row) => row.id !== route.accountId);
+    const granted = candidates.find((row) => this.modelPermissionState(row.id, modelId) === "granted");
+    const unknown = candidates.find((row) => this.modelPermissionState(row.id, modelId) === "unknown");
+    const target = granted ?? unknown;
+    if (!target) return;
+    // Intentional model-driven move: do not treat it as a failure
+    // displacement, or preferred switch-back would undo it immediately.
+    this.setMeta("preferred_displaced", "0");
+    this.storeActiveAccountRoute(route, { accountId: target.id, epoch: route.epoch + 1 });
+  }
+
+  /**
+   * Record the upstream quota allowance. When it falls to the configured
+   * threshold, rotate the route to the next healthy account before the
+   * current one starts rejecting requests. Returns true when rotated.
+   */
+  recordAccountQuota(accountId: string, remaining: number, allowRotate: boolean): boolean {
+    if (!accountId || !Number.isFinite(remaining)) return false;
+    const previous = this.ctx.storage.sql.exec<{ remaining: number; updated_at: number }>(
+      "SELECT remaining,updated_at FROM account_quota WHERE account_id=? LIMIT 1", accountId,
+    ).toArray()[0];
+    if (previous && previous.remaining === remaining && Date.now() - previous.updated_at < 60_000 && !allowRotate) {
+      return false;
+    }
+    this.ctx.storage.sql.exec(
+      `INSERT INTO account_quota(account_id,remaining,updated_at) VALUES(?,?,?)
+       ON CONFLICT(account_id) DO UPDATE SET remaining=excluded.remaining,updated_at=excluded.updated_at`,
+      accountId, remaining, Date.now(),
+    );
+    if (!allowRotate) return false;
+    const { quotaRotateThreshold } = this.gatewaySettings();
+    if (remaining > quotaRotateThreshold) return false;
+    const route = this.activeAccountRoute();
+    if (route.accountId !== accountId) return false;
+    const replacement = this.orderedAvailableAccounts().find((row) => row.id !== accountId);
+    if (!replacement) return false;
+    // Short cooldown so the exhausted account is not immediately reselected;
+    // preferred switch-back returns to it once healthy again.
+    const now = Date.now();
+    this.ctx.storage.sql.exec(
+      `INSERT INTO account_health(account_id,state,failure_kind,failure_count,cooldown_until,last_failure_at,updated_at)
+       VALUES(?,'cooldown','rate_limit',1,?,?,?)
+       ON CONFLICT(account_id) DO UPDATE SET state='cooldown',failure_kind='rate_limit',
+         cooldown_until=excluded.cooldown_until,last_failure_at=excluded.last_failure_at,updated_at=excluded.updated_at`,
+      accountId, now + 30 * 60_000, now, now,
+    );
+    if (this.preferredAccountId() === accountId) this.setMeta("preferred_displaced", "1");
+    this.storeActiveAccountRoute(route, { accountId: replacement.id, epoch: route.epoch + 1 });
+    void this.notifyAlert(
+      `quota_low_${accountId}`,
+      "账号额度见底，已提前轮换",
+      `${this.accountEmail(accountId)} 额度剩余 ${remaining}，已切换到 ${this.accountEmail(replacement.id)}。`,
+    ).catch(() => undefined);
+    return true;
+  }
+
   /**
    * Idempotently installs the operator-selected cross-deployment key. This is
    * intentionally part of Durable Object migration, not request routing: the
@@ -528,8 +842,11 @@ export class TenantState extends DurableObject<Env> {
     if (!/^m365_[A-Za-z0-9_-]{24,128}$/u.test(raw)) throw new Error("INVALID_BOOTSTRAP_GATEWAY_API_KEY");
     const name = this.env.BOOTSTRAP_GATEWAY_API_KEY_NAME?.trim() || "deployment-synced";
     const keyHash = await sha256(raw);
+    // Any existing row for this hash wins, whatever its state: a revoked,
+    // paused or expired deployment key must stay that way across restarts
+    // instead of being re-inserted (which also violated the UNIQUE hash).
     const existing = this.ctx.storage.sql.exec<{ found: number }>(
-      "SELECT 1 AS found FROM api_keys WHERE key_hash=? AND revoked=0 LIMIT 1",
+      "SELECT 1 AS found FROM api_keys WHERE key_hash=? LIMIT 1",
       keyHash,
     ).toArray()[0];
     if (existing?.found === 1) return;
@@ -584,7 +901,29 @@ export class TenantState extends DurableObject<Env> {
       "SELECT 1 AS found FROM accounts WHERE id=?",
       current.accountId,
     ).toArray()[0];
-    if (currentExists && this.accountAvailabilityRow(current.accountId).available) return current;
+    if (currentExists && this.accountAvailabilityRow(current.accountId).available) {
+      // Upgrade path: the account serving as main when this version first
+      // runs becomes the preferred main without operator action.
+      if (!this.preferredAccountId() && this.meta("auto_route_disabled") !== "1") {
+        this.setMeta("preferred_account_id", current.accountId);
+      }
+      // Preferred-main switch-back: only after a failure/quota displacement,
+      // never after an intentional model-driven move.
+      const preferred = this.preferredAccountId();
+      if (
+        preferred
+        && preferred !== current.accountId
+        && this.meta("auto_route_disabled") !== "1"
+        && this.meta("preferred_displaced") === "1"
+        && this.accountAvailabilityRow(preferred).available
+      ) {
+        const next: ActiveAccountRoute = { accountId: preferred, epoch: current.epoch + 1 };
+        this.setMeta("preferred_displaced", "0");
+        this.storeActiveAccountRoute(current, next);
+        return next;
+      }
+      return current;
+    }
     // When auto-routing is disabled (operator explicitly cancelled the default
     // account), do not auto-select a replacement. Requests will fail with a
     // clear "no active account" error until the operator manually activates one.
@@ -621,6 +960,9 @@ export class TenantState extends DurableObject<Env> {
     ).toArray()[0]?.sequence_no ?? Number.NEGATIVE_INFINITY;
     const replacement = this.orderedAvailableAccounts(sequence).find((row) => row.id !== expectedAccountId);
     const next = { accountId: replacement?.id ?? "", epoch: current.epoch + 1 };
+    if (this.preferredAccountId() === expectedAccountId && next.accountId !== expectedAccountId) {
+      this.setMeta("preferred_displaced", "1");
+    }
     this.storeActiveAccountRoute(current, next);
     return next;
   }
@@ -927,6 +1269,10 @@ export class TenantState extends DurableObject<Env> {
   }
 
   async accountPoolStatus(): Promise<AccountPoolStatus> {
+    return this.accountPoolStatusSync();
+  }
+
+  private accountPoolStatusSync(): AccountPoolStatus {
     const now = Date.now();
     const rows = this.ctx.storage.sql.exec<{ state: string; cooldown_until: number }>(
       `SELECT COALESCE(h.state,'healthy') AS state,COALESCE(h.cooldown_until,0) AS cooldown_until
@@ -958,10 +1304,10 @@ export class TenantState extends DurableObject<Env> {
   async selectAccount(preferredAccountId = "", excludedAccountIds: string[] = []): Promise<AccountSelection | null> {
     const preferred = preferredAccountId.trim();
     const excluded = new Set(excludedAccountIds.slice(0, 128).map((id) => id.trim()).filter(Boolean));
-    // One logical request may use the current active account and, after one
-    // confirmed pre-submit account failure, its immediate successor. Never
-    // expose a third account to the same request.
-    if (!preferred && excluded.size >= 2) return null;
+    // One logical request may walk the healthy pool after confirmed
+    // pre-visible-output failures, bounded so a pathological request cannot
+    // expose the whole pool.
+    if (!preferred && excluded.size >= 8) return null;
     const route = this.ensureActiveAccountRoute();
     if (!route.accountId || (preferred && preferred !== route.accountId) || excluded.has(route.accountId)) return null;
     const selected = this.ctx.storage.sql.exec<AccountRow>(
@@ -985,13 +1331,13 @@ export class TenantState extends DurableObject<Env> {
         accountId: selected.id,
         sequence: selected.sequence_no,
         egress: this.safeEgress(selected.egress_type),
+        licenseType: this.gatewaySettings().licenseType,
         routeEpoch: route.epoch,
         token,
       };
     } catch (cause) {
       // Route-generation changes are expected concurrency, not exceptional DO
-      // failures. A non-preferred selection may follow at most one immediate
-      // successor because selectAccount() rejects an exclusion set of size 2.
+      // failures; selection may follow the route to the next account.
       if (cause instanceof Error && cause.message === "ACCOUNT_NOT_ACTIVE") {
         return preferred ? null : this.selectAccount("", [...excluded, selected.id]);
       }
@@ -1018,6 +1364,13 @@ export class TenantState extends DurableObject<Env> {
         return this.accountAvailabilityRow(id);
       }
       const now = Date.now();
+      if (kind === "model_permission") {
+        // The account is healthy; it just cannot serve this model. Advance
+        // the route without cooldown or health penalty.
+        const next = this.advanceActiveAccount(id, expectedRouteEpoch);
+        routeChanged = next.accountId !== route.accountId || next.epoch !== route.epoch;
+        return { available: true, retryAfterMs: 0, isolated: false };
+      }
       const previous = this.ctx.storage.sql.exec<{ failure_kind: string; failure_count: number; last_failure_at: number }>(
         "SELECT failure_kind,failure_count,last_failure_at FROM account_health WHERE account_id=?",
         id,
@@ -1050,6 +1403,21 @@ export class TenantState extends DurableObject<Env> {
       return { available: false, retryAfterMs: isolated ? 0 : cooldownUntil - now, isolated };
     });
     if (routeChanged) await this.scheduleNextAlarm();
+    if (kind === "auth" || kind === "permanent") {
+      void this.notifyAlert(
+        `account_auth_${id}`,
+        "账号授权失效，已隔离",
+        `${this.accountEmail(id)} 出现 ${kind} 故障，需要重新授权。`,
+      ).catch(() => undefined);
+    }
+    const pool = this.accountPoolStatusSync();
+    if (pool.total > 0 && pool.available === 0) {
+      void this.notifyAlert(
+        "pool_exhausted",
+        "所有账号不可用",
+        `账号池共 ${pool.total} 个，冷却 ${pool.cooling} 个，隔离 ${pool.isolated} 个，请求将暂时失败。`,
+      ).catch(() => undefined);
+    }
     return result;
   }
 
@@ -1585,8 +1953,14 @@ export class TenantState extends DurableObject<Env> {
       accountId,
     ).toArray()[0];
     if (!found || !this.accountAvailabilityRow(accountId).available) return false;
+    // Manual activation also records the operator's preferred main account.
+    this.setMeta("preferred_account_id", accountId);
+    this.setMeta("preferred_displaced", "0");
     const route = this.activeAccountRoute();
-    if (route.accountId === accountId) return true;
+    if (route.accountId === accountId) {
+      this.setMeta("auto_route_disabled", "0");
+      return true;
+    }
     this.storeActiveAccountRoute(route, { accountId, epoch: route.epoch + 1 });
     // Re-enable auto-routing when an account is manually activated.
     this.setMeta("auto_route_disabled", "0");
@@ -1604,6 +1978,8 @@ export class TenantState extends DurableObject<Env> {
     const wasDisabled = this.meta("auto_route_disabled") === "1";
     if (!route.accountId && wasDisabled) return false;
     this.setMeta("auto_route_disabled", "1");
+    this.setMeta("preferred_account_id", "");
+    this.setMeta("preferred_displaced", "0");
     if (route.accountId) {
       this.storeActiveAccountRoute(route, { accountId: "", epoch: route.epoch + 1 });
     }
@@ -2006,7 +2382,7 @@ export class TenantState extends DurableObject<Env> {
       : (row.cooldown_until ?? 0) > now
         ? "cooldown"
         : "healthy";
-    const failureKind = ["rate_limit", "transient", "auth", "permanent"].includes(row.failure_kind ?? "")
+    const failureKind = ["rate_limit", "transient", "auth", "permanent", "model_permission"].includes(row.failure_kind ?? "")
       ? row.failure_kind as PublicAccount["failureKind"]
       : "";
     const refresh = active ? this.activeTokenRefreshSchedule(now) : null;
@@ -2026,6 +2402,16 @@ export class TenantState extends DurableObject<Env> {
       sequence: row.sequence_no,
       egress: this.safeEgress(row.egress_type),
       active,
+      preferred: this.preferredAccountId() === row.id,
+      quotaRemaining: this.ctx.storage.sql.exec<{ remaining: number }>(
+        "SELECT remaining FROM account_quota WHERE account_id=? LIMIT 1", row.id,
+      ).toArray()[0]?.remaining ?? null,
+      quotaUpdatedAt: (() => {
+        const updated = this.ctx.storage.sql.exec<{ updated_at: number }>(
+          "SELECT updated_at FROM account_quota WHERE account_id=? LIMIT 1", row.id,
+        ).toArray()[0]?.updated_at;
+        return updated ? new Date(updated).toISOString() : null;
+      })(),
       isolated: !active,
       status: health === "isolated" ? "isolated" : health === "cooldown" ? "cooldown" : row.expires_at > now ? "online" : "expired",
       tokenState,
@@ -2047,6 +2433,30 @@ export class TenantState extends DurableObject<Env> {
     return value === "relay5" || value === "relay7" ? value : "direct";
   }
 
+  private auditAPIKey(keyId: string, action: string, detail = ""): void {
+    try {
+      const row = this.ctx.storage.sql.exec<{ name: string }>(
+        "SELECT name FROM api_keys WHERE id=? LIMIT 1", keyId,
+      ).toArray()[0];
+      this.ctx.storage.sql.exec(
+        "INSERT INTO api_key_audit(key_id,key_name,action,detail,created_at) VALUES(?,?,?,?,?)",
+        keyId, row?.name ?? "", action, detail.slice(0, 500), Date.now(),
+      );
+      this.ctx.storage.sql.exec(
+        "DELETE FROM api_key_audit WHERE id NOT IN (SELECT id FROM api_key_audit ORDER BY id DESC LIMIT 1000)",
+      );
+    } catch { /* audit must never break key management */ }
+  }
+
+  async listAPIKeyAudit(limit = 100): Promise<Array<{ id: number; keyId: string; keyName: string; action: string; detail: string; createdAt: number }>> {
+    const bounded = Math.max(1, Math.min(500, Math.floor(limit) || 100));
+    return this.ctx.storage.sql.exec<{ id: number; keyId: string; keyName: string; action: string; detail: string; createdAt: number }>(
+      `SELECT id,key_id AS keyId,key_name AS keyName,action,detail,created_at AS createdAt
+       FROM api_key_audit ORDER BY id DESC LIMIT ?`,
+      bounded,
+    ).toArray();
+  }
+
   async createAPIKey(name: string, days: number): Promise<{ key: string; record: APIKeyRow }> {
     const normalizedName = typeof name === "string" ? name.trim() : "";
     if (!normalizedName || normalizedName.length > MAX_API_KEY_NAME_CHARACTERS) throw new Error("INVALID_API_KEY_NAME");
@@ -2061,6 +2471,12 @@ export class TenantState extends DurableObject<Env> {
       last_used_at: 0,
       expires_at: days > 0 ? now + days * 86_400_000 : 0,
       revoked: 0,
+      paused: 0,
+      paused_at: 0,
+      pause_reason: "",
+      note: "",
+      last_error_at: 0,
+      last_error_code: "",
     };
     this.ctx.storage.sql.exec(
       "INSERT INTO api_keys(id,name,prefix,key_hash,created_at,expires_at,revoked) VALUES(?,?,?,?,?,?,0)",
@@ -2071,21 +2487,162 @@ export class TenantState extends DurableObject<Env> {
       record.created_at,
       record.expires_at,
     );
+    this.auditAPIKey(record.id, "create", days > 0 ? `有效期 ${days} 天` : "永久有效");
     return { key: raw, record };
   }
 
-  async listAPIKeys(): Promise<Array<APIKeyRow & { personality_slug: string; rate_limit_rpm: number }>> {
-    return this.ctx.storage.sql.exec<APIKeyRow & { personality_slug: string; rate_limit_rpm: number }>(
-      "SELECT id,name,prefix,created_at,last_used_at,expires_at,revoked,personality_slug,rate_limit_rpm FROM api_keys ORDER BY created_at DESC",
+  async listAPIKeys(): Promise<APIKeyListRow[]> {
+    const now = Date.now();
+    const today = shanghaiDateStr(now);
+    const weekStart = shanghaiDateStr(now - 6 * 86_400_000);
+    const prevWeekStart = shanghaiDateStr(now - 13 * 86_400_000);
+    const prevMonthStart = shanghaiDateStr(now - 30 * 86_400_000);
+    const rows = this.ctx.storage.sql.exec<APIKeyListRow>(
+      `SELECT k.id,k.name,k.prefix,k.created_at,k.last_used_at,k.expires_at,k.revoked,
+              k.paused,k.paused_at,k.pause_reason,k.note,k.last_error_at,k.last_error_code,
+              k.personality_slug,k.rate_limit_rpm,
+              COALESCE(SUM(CASE WHEN u.date_str=? THEN u.request_count END),0) AS today_requests,
+              COALESCE(SUM(CASE WHEN u.date_str=? THEN u.token_in END),0) AS today_token_in,
+              COALESCE(SUM(CASE WHEN u.date_str=? THEN u.token_out END),0) AS today_token_out,
+              COALESCE(SUM(CASE WHEN u.date_str=? THEN u.error_count END),0) AS today_errors,
+              COALESCE(SUM(CASE WHEN u.date_str>=? THEN u.request_count END),0) AS week_requests,
+              COALESCE(SUM(CASE WHEN u.date_str>=? THEN u.token_in END),0) AS week_token_in,
+              COALESCE(SUM(CASE WHEN u.date_str>=? THEN u.token_out END),0) AS week_token_out,
+              COALESCE(SUM(CASE WHEN u.date_str>=? THEN u.error_count END),0) AS week_errors,
+              COALESCE(SUM(CASE WHEN u.date_str>=? AND u.date_str<? THEN u.request_count END),0) AS prev_week_requests,
+              COALESCE(SUM(CASE WHEN u.date_str>=? AND u.date_str<? THEN u.request_count END),0) AS prev_month_requests
+       FROM api_keys k LEFT JOIN api_key_usage u ON u.key_id=k.id AND u.date_str>=?
+       GROUP BY k.id ORDER BY k.created_at DESC`,
+      today, today, today, today,
+      weekStart, weekStart, weekStart, weekStart,
+      prevWeekStart, weekStart,
+      prevMonthStart, today,
+      prevMonthStart,
     ).toArray();
+    for (const row of rows) {
+      row.anomaly = "";
+      if (row.revoked || row.paused) continue;
+      const prevDailyAvg = row.prev_week_requests / 7;
+      if (row.today_requests >= 20 && row.today_requests > Math.max(50, prevDailyAvg * 3)) {
+        row.anomaly = `今日请求 ${row.today_requests} 次，远高于此前日均 ${prevDailyAvg.toFixed(1)} 次`;
+      } else if (
+        row.today_requests >= 5
+        && row.prev_month_requests === 0
+        && row.created_at < now - 30 * 86_400_000
+      ) {
+        row.anomaly = "长期未使用后今日突然被使用";
+      }
+    }
+    return rows;
   }
 
   async revokeAPIKey(id: string): Promise<boolean> {
-    return this.ctx.storage.sql.exec("UPDATE api_keys SET revoked=1 WHERE id=?", id).rowsWritten > 0;
+    const changed = this.ctx.storage.sql.exec(
+      "UPDATE api_keys SET revoked=1,paused=0,paused_at=0,pause_reason='' WHERE id=? AND revoked=0", id,
+    ).rowsWritten > 0;
+    if (changed) this.auditAPIKey(id, "revoke");
+    return changed || this.ctx.storage.sql.exec<{ found: number }>(
+      "SELECT 1 AS found FROM api_keys WHERE id=? LIMIT 1", id,
+    ).toArray().length > 0;
   }
 
   async deleteAPIKey(id: string): Promise<boolean> {
-    return this.ctx.storage.sql.exec("DELETE FROM api_keys WHERE id=?", id).rowsWritten > 0;
+    const exists = this.ctx.storage.sql.exec<{ found: number }>(
+      "SELECT 1 AS found FROM api_keys WHERE id=? LIMIT 1", id,
+    ).toArray().length > 0;
+    if (!exists) return false;
+    this.auditAPIKey(id, "delete", "硬删除（含用量/对话记录）");
+    this.ctx.storage.transactionSync(() => {
+      this.ctx.storage.sql.exec("DELETE FROM api_key_usage WHERE key_id=?", id);
+      this.ctx.storage.sql.exec("DELETE FROM api_key_rate_windows WHERE key_id=?", id);
+      this.ctx.storage.sql.exec("DELETE FROM conversation_log WHERE key_id=?", id);
+      this.ctx.storage.sql.exec("DELETE FROM request_dedup WHERE key_id=?", id);
+      this.ctx.storage.sql.exec("DELETE FROM api_keys WHERE id=?", id);
+    });
+    return true;
+  }
+
+  /** Partial update: only fields present in the patch are touched. */
+  async updateAPIKey(id: string, patch: APIKeyPatch): Promise<boolean> {
+    const row = this.ctx.storage.sql.exec<{ revoked: number; paused: number }>(
+      "SELECT revoked,paused FROM api_keys WHERE id=? LIMIT 1", id,
+    ).toArray()[0];
+    if (!row) return false;
+    const changes: string[] = [];
+    const sets: string[] = [];
+    const values: Array<string | number> = [];
+    if (patch.name !== undefined) {
+      const name = patch.name.trim();
+      if (!name || name.length > MAX_API_KEY_NAME_CHARACTERS) throw new Error("INVALID_API_KEY_NAME");
+      sets.push("name=?"); values.push(name); changes.push(`改名为 ${name}`);
+    }
+    if (patch.note !== undefined) {
+      const note = patch.note.trim().slice(0, MAX_API_KEY_NOTE_CHARACTERS);
+      sets.push("note=?"); values.push(note); changes.push(note ? `备注：${note}` : "清空备注");
+    }
+    const touchesState = patch.days !== undefined || patch.personalitySlug !== undefined
+      || patch.rateLimitRpm !== undefined || patch.paused !== undefined;
+    if (row.revoked && touchesState) throw new Error("INVALID_API_KEY_STATE");
+    if (patch.days !== undefined) {
+      if (!Number.isInteger(patch.days) || patch.days < 0 || patch.days > MAX_API_KEY_VALIDITY_DAYS) {
+        throw new Error("INVALID_API_KEY_DAYS");
+      }
+      sets.push("expires_at=?");
+      values.push(patch.days > 0 ? Date.now() + patch.days * 86_400_000 : 0);
+      changes.push(patch.days > 0 ? `有效期改为 ${patch.days} 天` : "有效期改为永久");
+    }
+    if (patch.personalitySlug !== undefined) {
+      const slug = patch.personalitySlug.trim();
+      if (slug) {
+        const exists = this.ctx.storage.sql.exec(
+          "SELECT 1 FROM personalities WHERE slug=? LIMIT 1", slug,
+        ).toArray().length > 0;
+        if (!exists) throw new Error("INVALID_API_KEY_PERSONALITY");
+      }
+      sets.push("personality_slug=?"); values.push(slug);
+      changes.push(slug ? `绑定人格 ${slug}` : "取消人格绑定");
+    }
+    if (patch.rateLimitRpm !== undefined) {
+      if (!Number.isFinite(patch.rateLimitRpm)) throw new Error("INVALID_API_KEY_RATE_LIMIT");
+      const limit = Math.max(0, Math.min(10_000, Math.floor(patch.rateLimitRpm)));
+      sets.push("rate_limit_rpm=?"); values.push(limit);
+      changes.push(limit > 0 ? `限速 ${limit}/min` : "取消限速");
+    }
+    let action = "update";
+    if (patch.paused !== undefined) {
+      if (patch.paused) {
+        const reason = (patch.pauseReason ?? "").trim().slice(0, MAX_API_KEY_NOTE_CHARACTERS);
+        sets.push("paused=1", "paused_at=?", "pause_reason=?");
+        values.push(Date.now(), reason);
+        action = "pause";
+        changes.push(reason ? `暂停：${reason}` : "暂停");
+      } else {
+        sets.push("paused=0", "paused_at=0", "pause_reason=''");
+        action = "resume";
+        changes.push("恢复使用");
+      }
+    }
+    if (sets.length === 0) return true;
+    this.ctx.storage.sql.exec(`UPDATE api_keys SET ${sets.join(",")} WHERE id=?`, ...values, id);
+    this.auditAPIKey(id, action, changes.join("；"));
+    return true;
+  }
+
+  async bulkAPIKeys(ids: string[], action: "pause" | "resume" | "revoke", reason = ""): Promise<{ updated: number; failed: string[] }> {
+    const unique = [...new Set(ids.map((value) => value.trim()).filter(Boolean))].slice(0, 200);
+    let updated = 0;
+    const failed: string[] = [];
+    for (const id of unique) {
+      try {
+        const ok = action === "revoke"
+          ? await this.revokeAPIKey(id)
+          : await this.updateAPIKey(id, action === "pause" ? { paused: true, pauseReason: reason } : { paused: false });
+        if (ok) updated += 1; else failed.push(id);
+      } catch {
+        failed.push(id);
+      }
+    }
+    return { updated, failed };
   }
 
   async createPersonality(name: string, slug: string, systemPrompt: string): Promise<{ id: string; name: string; slug: string; createdAt: number }> {
@@ -2103,20 +2660,27 @@ export class TenantState extends DurableObject<Env> {
     return { id, name: normalizedName, slug: normalizedSlug, createdAt: now };
   }
 
-  async listPersonalities(): Promise<Array<{ id: string; name: string; slug: string; systemPrompt: string; createdAt: number; updatedAt: number; isActive: boolean }>> {
+  async listPersonalities(): Promise<Array<{ id: string; name: string; slug: string; systemPrompt: string; mode: string; createdAt: number; updatedAt: number; isActive: boolean }>> {
     const activeId = this.meta("active_personality_id") ?? "";
-    const rows = this.ctx.storage.sql.exec<{ id: string; name: string; slug: string; systemPrompt: string; createdAt: number; updatedAt: number }>(
-      "SELECT id,name,slug,system_prompt AS systemPrompt,created_at AS createdAt,updated_at AS updatedAt FROM personalities ORDER BY created_at DESC",
+    const rows = this.ctx.storage.sql.exec<{ id: string; name: string; slug: string; systemPrompt: string; mode: string; createdAt: number; updatedAt: number }>(
+      "SELECT id,name,slug,system_prompt AS systemPrompt,mode,created_at AS createdAt,updated_at AS updatedAt FROM personalities ORDER BY created_at DESC",
     ).toArray();
-    return rows.map((row) => ({ ...row, isActive: row.id === activeId }));
+    return rows.map((row) => ({ ...row, mode: row.mode === "replace" ? "replace" : "append", isActive: row.id === activeId }));
   }
 
-  async getPersonalityBySlug(slug: string): Promise<{ systemPrompt: string } | null> {
-    const row = this.ctx.storage.sql.exec<{ system_prompt: string }>(
-      "SELECT system_prompt FROM personalities WHERE slug=? LIMIT 1",
+  async getPersonalityBySlug(slug: string): Promise<{ systemPrompt: string; mode: string } | null> {
+    const row = this.ctx.storage.sql.exec<{ system_prompt: string; mode: string }>(
+      "SELECT system_prompt,mode FROM personalities WHERE slug=? LIMIT 1",
       slug.trim().toLowerCase(),
     ).toArray()[0];
-    return row ? { systemPrompt: row.system_prompt } : null;
+    return row ? { systemPrompt: row.system_prompt, mode: row.mode === "replace" ? "replace" : "append" } : null;
+  }
+
+  async setPersonalityMode(id: string, mode: string): Promise<boolean> {
+    if (mode !== "append" && mode !== "replace") throw new Error("INVALID_PERSONALITY_MODE");
+    return this.ctx.storage.sql.exec(
+      "UPDATE personalities SET mode=?,updated_at=? WHERE id=?", mode, Date.now(), id,
+    ).rowsWritten > 0;
   }
 
   async deletePersonality(id: string): Promise<boolean> {
@@ -2175,19 +2739,20 @@ export class TenantState extends DurableObject<Env> {
 
   async validAPIKey(raw: string): Promise<boolean> {
     const info = await this.authenticateAPIKey(raw);
-    return info !== null;
+    return info !== null && !info.paused;
   }
 
-  async authenticateAPIKey(raw: string): Promise<{ id: string; personalitySlug: string; rateLimitRpm: number } | null> {
+  async authenticateAPIKey(raw: string): Promise<{ id: string; personalitySlug: string; rateLimitRpm: number; paused: boolean } | null> {
     if (!raw) return null;
     const now = Date.now();
-    const row = this.ctx.storage.sql.exec<{ id: string; last_used_at: number; personality_slug: string; rate_limit_rpm: number }>(
-      "SELECT id,last_used_at,personality_slug,rate_limit_rpm FROM api_keys WHERE key_hash=? AND revoked=0 AND (expires_at=0 OR expires_at>?)",
+    const row = this.ctx.storage.sql.exec<{ id: string; last_used_at: number; personality_slug: string; rate_limit_rpm: number; paused: number }>(
+      "SELECT id,last_used_at,personality_slug,rate_limit_rpm,paused FROM api_keys WHERE key_hash=? AND revoked=0 AND (expires_at=0 OR expires_at>?)",
       await sha256(raw),
       now,
     ).toArray()[0];
     if (!row) return null;
-    if (row.last_used_at <= now - API_KEY_LAST_USED_WRITE_INTERVAL_MS) {
+    const paused = row.paused === 1;
+    if (!paused && row.last_used_at <= now - API_KEY_LAST_USED_WRITE_INTERVAL_MS) {
       this.ctx.storage.sql.exec(
         "UPDATE api_keys SET last_used_at=? WHERE id=? AND last_used_at<=?",
         now,
@@ -2195,7 +2760,7 @@ export class TenantState extends DurableObject<Env> {
         now - API_KEY_LAST_USED_WRITE_INTERVAL_MS,
       );
     }
-    return { id: row.id, personalitySlug: row.personality_slug || "", rateLimitRpm: row.rate_limit_rpm || 0 };
+    return { id: row.id, personalitySlug: row.personality_slug || "", rateLimitRpm: row.rate_limit_rpm || 0, paused };
   }
 
   async updateAPIKeyPersonality(id: string, personalitySlug: string): Promise<boolean> {
@@ -2213,44 +2778,98 @@ export class TenantState extends DurableObject<Env> {
   }
 
   async checkRateLimit(keyId: string, rpm: number): Promise<boolean> {
-    if (rpm <= 0) return true;
+    return (await this.checkRateLimitDetailed(keyId, rpm)).allowed;
+  }
+
+  /**
+   * Weighted sliding window: the previous minute counts only for the part
+   * still inside the trailing 60 seconds, so a limit of 1/min really means
+   * roughly one request per minute instead of up to two minutes of silence.
+   */
+  async checkRateLimitDetailed(keyId: string, rpm: number): Promise<{ allowed: boolean; retryAfterSeconds: number }> {
+    if (rpm <= 0) return { allowed: true, retryAfterSeconds: 0 };
     const now = Date.now();
     const windowStart = Math.floor(now / 60_000) * 60_000;
-    // Sum counts in the current and previous minute windows (sliding 60s)
-    const row = this.ctx.storage.sql.exec<{ total: number }>(
-      "SELECT COALESCE(SUM(count),0) AS total FROM api_key_rate_windows WHERE key_id=? AND window_start>=?",
+    const rows = this.ctx.storage.sql.exec<{ window_start: number; count: number }>(
+      "SELECT window_start,count FROM api_key_rate_windows WHERE key_id=? AND window_start>=?",
       keyId,
       windowStart - 60_000,
-    ).one();
-    if (row.total >= rpm) return false;
+    ).toArray();
+    const current = rows.find((row) => row.window_start === windowStart)?.count ?? 0;
+    const previous = rows.find((row) => row.window_start === windowStart - 60_000)?.count ?? 0;
+    const elapsedFraction = (now - windowStart) / 60_000;
+    const weighted = previous * (1 - elapsedFraction) + current;
+    if (weighted >= rpm) {
+      let waitMs: number;
+      if (current < rpm && previous > 0) {
+        // Wait until the decaying previous window drops the total below rpm.
+        const neededFraction = 1 - (rpm - current) / previous;
+        waitMs = Math.max(1_000, (neededFraction - elapsedFraction) * 60_000);
+      } else {
+        waitMs = (windowStart + 60_000 - now)
+          + (current > rpm ? (1 - rpm / current) * 60_000 : 1_000);
+      }
+      return { allowed: false, retryAfterSeconds: Math.max(1, Math.ceil(waitMs / 1_000)) };
+    }
     this.ctx.storage.sql.exec(
       "INSERT INTO api_key_rate_windows(key_id,window_start,count) VALUES(?,?,1) ON CONFLICT(key_id,window_start) DO UPDATE SET count=count+1",
       keyId,
       windowStart,
     );
-    // Opportunistic cleanup: delete windows older than 2 minutes
     this.ctx.storage.sql.exec("DELETE FROM api_key_rate_windows WHERE window_start<?", windowStart - 120_000);
-    return true;
+    return { allowed: true, retryAfterSeconds: 0 };
   }
 
   private static readonly API_KEY_USAGE_RETENTION_DAYS = 90;
   private apiKeyUsageWritesSincePrune = 0;
   private static readonly API_KEY_USAGE_PRUNE_INTERVAL = 128;
 
-  async recordAPIKeyUsage(keyId: string, tokenIn: number, tokenOut: number, isError: boolean): Promise<void> {
+  async recordAPIKeyUsage(keyId: string, tokenIn: number, tokenOut: number, isError: boolean, errorCode = ""): Promise<void> {
     const now = new Date();
-    const dateStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+    const dateStr = shanghaiDateStr(now.getTime());
+    if (isError) {
+      this.ctx.storage.sql.exec(
+        "UPDATE api_keys SET last_error_at=?,last_error_code=? WHERE id=?",
+        now.getTime(), errorCode.slice(0, 128), keyId,
+      );
+    }
     this.ctx.storage.sql.exec(
       `INSERT INTO api_key_usage(key_id,date_str,request_count,token_in,token_out,error_count) VALUES(?,?,1,?,?,?)
        ON CONFLICT(key_id,date_str) DO UPDATE SET request_count=request_count+1,token_in=token_in+?,token_out=token_out+?,error_count=error_count+?`,
       keyId, dateStr, tokenIn, tokenOut, isError ? 1 : 0,
       tokenIn, tokenOut, isError ? 1 : 0,
     );
+    // Anomaly alert: today's volume far above the prior-week daily average.
+    // Checked opportunistically; notifyAlert de-duplicates per key per hour,
+    // and the meta marker limits this to once per day per key.
+    try {
+      const todayCount = this.ctx.storage.sql.exec<{ request_count: number }>(
+        "SELECT request_count FROM api_key_usage WHERE key_id=? AND date_str=? LIMIT 1", keyId, dateStr,
+      ).toArray()[0]?.request_count ?? 0;
+      if (todayCount >= 50 && this.meta(`alert_anomaly_day_${keyId}`) !== dateStr) {
+        const prevStart = shanghaiDateStr(now.getTime() - 7 * 86_400_000);
+        const prevTotal = this.ctx.storage.sql.exec<{ total: number }>(
+          "SELECT COALESCE(SUM(request_count),0) AS total FROM api_key_usage WHERE key_id=? AND date_str>=? AND date_str<?",
+          keyId, prevStart, dateStr,
+        ).toArray()[0]?.total ?? 0;
+        const prevDailyAvg = prevTotal / 7;
+        if (todayCount > Math.max(50, prevDailyAvg * 3)) {
+          this.setMeta(`alert_anomaly_day_${keyId}`, dateStr);
+          const keyName = this.ctx.storage.sql.exec<{ name: string }>(
+            "SELECT name FROM api_keys WHERE id=? LIMIT 1", keyId,
+          ).toArray()[0]?.name ?? keyId.slice(0, 8);
+          void this.notifyAlert(
+            `key_anomaly_${keyId}`,
+            "API Key 用量异常",
+            `密钥「${keyName}」今日已请求 ${todayCount} 次，远高于此前日均 ${prevDailyAvg.toFixed(1)} 次，请确认是否为本人使用。`,
+          ).catch(() => undefined);
+        }
+      }
+    } catch { /* alerts must never break usage accounting */ }
     // Opportunistic cleanup: every 128 writes, delete rows older than 90 days
     const nextPrune = this.apiKeyUsageWritesSincePrune + 1;
     if (nextPrune >= TenantState.API_KEY_USAGE_PRUNE_INTERVAL) {
-      const cutoff = new Date(now.getTime() - TenantState.API_KEY_USAGE_RETENTION_DAYS * 86_400_000);
-      const cutoffStr = `${cutoff.getFullYear()}-${String(cutoff.getMonth() + 1).padStart(2, "0")}-${String(cutoff.getDate()).padStart(2, "0")}`;
+      const cutoffStr = shanghaiDateStr(now.getTime() - TenantState.API_KEY_USAGE_RETENTION_DAYS * 86_400_000);
       this.ctx.storage.sql.exec("DELETE FROM api_key_usage WHERE date_str<?", cutoffStr);
       this.apiKeyUsageWritesSincePrune = 0;
     } else {
@@ -2265,14 +2884,15 @@ export class TenantState extends DurableObject<Env> {
     keyUsageRanking: Array<{ keyId: string; requestCount: number; tokenIn: number; tokenOut: number; errorCount: number }>;
     hourlyTrend: Array<{ hour: number; requestCount: number; errorCount: number }>;
     conversationStorage: { totalEntries: number; estimatedSizeKB: number };
+    modelUsage: Array<{ model: string; requestCount: number; tokenIn: number; tokenOut: number; priceInPerM: number; priceOutPerM: number; costUsd: number }>;
+    costEstimate: { totalUsd: number; totalCny: number; range: string };
   }> {
     const now = Date.now();
     // Determine time range and bucket size for trend chart
     const rangeMs = range === "day" ? 86_400_000 : range === "week" ? 7 * 86_400_000 : 30 * 86_400_000;
     const bucketMs = range === "day" ? 3_600_000 : range === "week" ? 6 * 3_600_000 : 24 * 3_600_000;
     const bucketCount = range === "day" ? 24 : range === "week" ? 28 : 30;
-    const todayStart = new Date(); todayStart.setHours(0, 0, 0, 0);
-    const todayStartMs = todayStart.getTime();
+    const todayStartMs = shanghaiDayStartMs(now);
     // Today's stats from conversation_log
     const todayRows = this.ctx.storage.sql.exec<{ cnt: number; err: number; tin: number; tout: number }>(
       "SELECT COUNT(*) AS cnt, SUM(CASE WHEN status!=200 THEN 1 ELSE 0 END) AS err, COALESCE(SUM(token_in),0) AS tin, COALESCE(SUM(token_out),0) AS tout FROM conversation_log WHERE created_at>=?",
@@ -2287,8 +2907,7 @@ export class TenantState extends DurableObject<Env> {
       "SELECT account_ref, COUNT(*) AS cnt, SUM(CASE WHEN http_status>=400 THEN 1 ELSE 0 END) AS err, COALESCE(SUM(token_in),0) AS tin, COALESCE(SUM(token_out),0) AS tout FROM recorded_request_metrics WHERE account_ref!='' GROUP BY account_ref ORDER BY cnt DESC LIMIT 20",
     ).toArray();
     // Per-key usage ranking (from api_key_usage, last 7 days)
-    const since7d = new Date(now - 7 * 86_400_000);
-    const since7dStr = `${since7d.getFullYear()}-${String(since7d.getMonth() + 1).padStart(2, "0")}-${String(since7d.getDate()).padStart(2, "0")}`;
+    const since7dStr = shanghaiDateStr(now - 7 * 86_400_000);
     const keyRanking = this.ctx.storage.sql.exec<{ key_id: string; cnt: number; tin: number; tout: number; err: number }>(
       "SELECT key_id, SUM(request_count) AS cnt, SUM(token_in) AS tin, SUM(token_out) AS tout, SUM(error_count) AS err FROM api_key_usage WHERE date_str>=? GROUP BY key_id ORDER BY cnt DESC LIMIT 10",
       since7dStr,
@@ -2307,6 +2926,37 @@ export class TenantState extends DurableObject<Env> {
       const r = hourMap.get(h);
       hourlyTrend.push({ hour: h, requestCount: r?.cnt ?? 0, errorCount: r?.err ?? 0 });
     }
+    // Per-model token usage in range + reference-price cost estimate.
+    // Prices are USD per 1M tokens, approximate official list prices used
+    // only to show what the same volume would cost via paid APIs.
+    const MODEL_PRICES: Record<string, { in: number; out: number }> = {
+      "gpt-5.5": { in: 5, out: 30 },
+      "gpt-5.5-reasoning": { in: 5, out: 30 },
+      "gpt-5.6-sol": { in: 5, out: 30 },
+      "gpt-5.6-reasoning": { in: 5, out: 30 },
+      "gpt-6-sol": { in: 5, out: 30 },
+      "gpt-6.1-sol": { in: 5, out: 30 },
+      "gpt-6-astra": { in: 5, out: 30 },
+      "claude-sonnet": { in: 3, out: 15 },
+      "claude-sonnet-reasoning": { in: 3, out: 15 },
+      "claude-sonnet-5": { in: 3, out: 15 },
+      "claude-opus-5.5": { in: 15, out: 75 },
+      "claude-fable-5.1": { in: 15, out: 75 },
+    };
+    const modelRows = this.ctx.storage.sql.exec<{ model: string; cnt: number; tin: number; tout: number }>(
+      "SELECT model, COUNT(*) AS cnt, COALESCE(SUM(token_in),0) AS tin, COALESCE(SUM(token_out),0) AS tout FROM conversation_log WHERE created_at>=? AND model!='' GROUP BY model ORDER BY tin+tout DESC",
+      sinceRange,
+    ).toArray();
+    const modelUsage = modelRows.map((r) => {
+      const price = MODEL_PRICES[r.model] ?? { in: 3, out: 15 };
+      const costUsd = (r.tin / 1_000_000) * price.in + (r.tout / 1_000_000) * price.out;
+      return {
+        model: r.model, requestCount: r.cnt, tokenIn: r.tin, tokenOut: r.tout,
+        priceInPerM: price.in, priceOutPerM: price.out,
+        costUsd: Math.round(costUsd * 10000) / 10000,
+      };
+    });
+    const totalCostUsd = modelUsage.reduce((sum, m) => sum + m.costUsd, 0);
     // Conversation log storage estimate for capacity warning
     const convStorage = this.ctx.storage.sql.exec<{ cnt: number; sz: number }>(
       "SELECT COUNT(*) AS cnt, COALESCE(SUM(LENGTH(request_messages)+LENGTH(response_messages)),0) AS sz FROM conversation_log",
@@ -2337,12 +2987,17 @@ export class TenantState extends DurableObject<Env> {
         errorCount: r.err,
       })),
       hourlyTrend,
+      modelUsage,
+      costEstimate: {
+        totalUsd: Math.round(totalCostUsd * 100) / 100,
+        totalCny: Math.round(totalCostUsd * 7.2 * 100) / 100,
+        range,
+      },
     };
   }
 
   async getAPIKeyUsage(days = 7): Promise<Array<{ keyId: string; dateStr: string; requestCount: number; tokenIn: number; tokenOut: number; errorCount: number }>> {
-    const since = new Date(Date.now() - days * 86_400_000);
-    const sinceStr = `${since.getFullYear()}-${String(since.getMonth() + 1).padStart(2, "0")}-${String(since.getDate()).padStart(2, "0")}`;
+    const sinceStr = shanghaiDateStr(Date.now() - (days - 1) * 86_400_000);
     return this.ctx.storage.sql.exec<{ keyId: string; dateStr: string; requestCount: number; tokenIn: number; tokenOut: number; errorCount: number }>(
       "SELECT key_id AS keyId,date_str AS dateStr,request_count AS requestCount,token_in AS tokenIn,token_out AS tokenOut,error_count AS errorCount FROM api_key_usage WHERE date_str>=? ORDER BY date_str DESC,key_id",
       sinceStr,
@@ -2441,11 +3096,8 @@ export class TenantState extends DurableObject<Env> {
       "DELETE FROM conversation_log WHERE key_id=? AND id NOT IN (SELECT id FROM conversation_log WHERE key_id=? ORDER BY created_at DESC LIMIT ?)",
       keyId, keyId, TenantState.CONVERSATION_LOG_MAX_PER_KEY,
     );
-    // TTL cleanup: delete entries older than 7 days (best-effort, any key)
-    this.ctx.storage.sql.exec(
-      "DELETE FROM conversation_log WHERE created_at<?",
-      now - TenantState.CONVERSATION_LOG_TTL_MS,
-    );
+    // TTL cleanup per operator retention setting (best-effort, any key)
+    this.pruneExpiredLogs();
   }
 
   async listConversations(keyId: string, limit = 50, filter?: {
@@ -2559,71 +3211,87 @@ export class TenantState extends DurableObject<Env> {
 
   // --- Account model permission probing ---
   async getAccountModelPermissions(accountId: string): Promise<Array<{
-    modelId: string; hasPermission: boolean; errorMessage: string; checkedAt: string | null;
+    modelId: string; hasPermission: boolean; state: ModelPermissionState; errorMessage: string; checkedAt: string | null;
   }>> {
-    const rows = this.ctx.storage.sql.exec<{ model_id: string; has_permission: number; error_message: string; checked_at: number }>(
-      "SELECT model_id,has_permission,error_message,checked_at FROM account_model_permissions WHERE account_id=? ORDER BY model_id",
+    const rows = this.ctx.storage.sql.exec<{ model_id: string; has_permission: number; state: string; error_message: string; checked_at: number }>(
+      "SELECT model_id,has_permission,state,error_message,checked_at FROM account_model_permissions WHERE account_id=? ORDER BY model_id",
       accountId.trim(),
     ).toArray();
-    return rows.map((r) => ({
-      modelId: r.model_id,
-      hasPermission: r.has_permission === 1,
-      errorMessage: r.error_message,
-      checkedAt: r.checked_at > 0 ? new Date(r.checked_at).toISOString() : null,
-    }));
+    return rows.map((r) => {
+      const state: ModelPermissionState = r.state === "granted" || r.state === "denied" || r.state === "unknown"
+        ? r.state
+        : r.has_permission === 1 ? "granted" : "denied";
+      return {
+        modelId: r.model_id,
+        hasPermission: state === "granted",
+        state,
+        errorMessage: r.error_message,
+        checkedAt: r.checked_at > 0 ? new Date(r.checked_at).toISOString() : null,
+      };
+    });
   }
 
   async probeAccountModels(accountId: string, modelFilter?: string): Promise<Array<{
-    modelId: string; hasPermission: boolean; errorMessage: string;
+    modelId: string; hasPermission: boolean; state: ModelPermissionState; errorMessage: string; checkedAt: string;
   }>> {
     const id = accountId.trim();
     if (!id) throw new Error("ACCOUNT_NOT_FOUND");
-    // Read token for this specific account (not just active account)
     const token = await this.readAccountToken(id);
     if (!token) throw new Error("ACCOUNT_NOT_FOUND");
-    // Get all models from catalog, optionally filtered to a single model
     const catalog = modelCatalog();
     const modelsToProbe = modelFilter ? catalog.filter((m) => m.id === modelFilter) : catalog;
-    const results: Array<{ modelId: string; hasPermission: boolean; errorMessage: string }> = [];
-    const now = Date.now();
-    // Probe each model with a 5-second timeout
+    const results: Array<{
+      modelId: string; hasPermission: boolean; state: ModelPermissionState; errorMessage: string; checkedAt: string;
+    }> = [];
+    const licenseType = this.gatewaySettings().licenseType;
     for (const m of modelsToProbe) {
       const modelId = m.id as string;
+      const checkedAt = new Date().toISOString();
       try {
         const tone = modelTone(modelId, "");
+        // Fixed-passphrase probe: any old text back is not proof of
+        // permission, because license refusals arrive as ordinary replies.
         const probeResult = await chatHub(token, {
-          text: "hi",
+          text: "Reply with exactly this token and nothing else: M365_PROBE_OK",
           conversationId: crypto.randomUUID(),
           sessionId: crypto.randomUUID(),
           started: true,
           tone,
-          deadlineAt: Date.now() + 5_000,
+          licenseType,
+          deadlineAt: Date.now() + 20_000,
         });
-        // If we got any text back, the model is available
-        results.push({ modelId, hasPermission: true, errorMessage: "" });
+        const text = probeResult.text ?? "";
+        if (isModelLicenseRefusal(text)) {
+          results.push({ modelId, hasPermission: false, state: "denied", errorMessage: "model_license_required", checkedAt });
+        } else if (text.includes("M365_PROBE_OK")) {
+          results.push({ modelId, hasPermission: true, state: "granted", errorMessage: "", checkedAt });
+        } else if (text.trim()) {
+          // Answered, but not with the passphrase: the model responded, yet
+          // this is weaker evidence than an exact match.
+          results.push({ modelId, hasPermission: true, state: "granted", errorMessage: "probe_reply_unverified", checkedAt });
+        } else {
+          results.push({ modelId, hasPermission: false, state: "unknown", errorMessage: "probe_empty_reply", checkedAt });
+        }
       } catch (cause) {
         const msg = cause instanceof Error ? cause.message : String(cause ?? "unknown");
         const upper = msg.toUpperCase();
-        // Auth errors are account-level, not model-specific
         const isAuthError = upper.includes("FORBIDDEN") || upper.includes("UNAUTHORIZED")
           || upper.includes("INVALID_GRANT") || upper.startsWith("WS_DIAL_FAILED:401")
           || upper.startsWith("WS_DIAL_FAILED:403");
+        const isTimeout = upper.includes("TIMEOUT") || upper.includes("DEADLINE");
         results.push({
           modelId,
           hasPermission: false,
-          errorMessage: isAuthError ? "account_auth_error" : msg,
+          // Timeouts and transient failures prove nothing about permission.
+          state: isAuthError ? "denied" : "unknown",
+          errorMessage: isAuthError ? "account_auth_error" : isTimeout ? "probe_timeout" : msg,
+          checkedAt,
         });
       }
     }
-    // Persist results to SQLite
-    this.ctx.storage.transactionSync(() => {
-      for (const r of results) {
-        this.ctx.storage.sql.exec(
-          "INSERT OR REPLACE INTO account_model_permissions (account_id,model_id,has_permission,error_message,checked_at) VALUES (?,?,?,?,?)",
-          id, r.modelId, r.hasPermission ? 1 : 0, r.errorMessage, now,
-        );
-      }
-    });
+    for (const r of results) {
+      this.recordModelPermission(id, r.modelId, r.state, r.errorMessage);
+    }
     return results;
   }
 

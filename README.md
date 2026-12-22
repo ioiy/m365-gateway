@@ -1,6 +1,6 @@
 # M365 Gateway Cloudflare 原生开源版（CF 版）
 
-版本：`0.1.7`
+版本：`0.3.4`
 部署形态：Cloudflare Workers + Static Assets + Durable Objects + KV +（可选）R2 冷归档
 
 ---
